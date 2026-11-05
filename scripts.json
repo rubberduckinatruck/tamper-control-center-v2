@@ -10,14 +10,14 @@
   },
   "build": {
     "scanned": 27,
-    "published": 14,
-    "skipped": 13,
-    "warnings": 96,
+    "published": 13,
+    "skipped": 14,
+    "warnings": 102,
     "draftsValidated": 0
   },
   "summary": {
-    "total": 14,
-    "current": 14,
+    "total": 13,
+    "current": 13,
     "archived": 0,
     "byCategory": {
       "canva": 1,
@@ -25,19 +25,19 @@
       "gmail": 1,
       "google-apps-script": 3,
       "google-classroom": 2,
-      "gpt": 3,
+      "gpt": 2,
       "special-education": 1,
       "synergy": 1,
       "wayground": 1
     },
     "byRole": {
       "development": 3,
-      "personal": 5,
+      "personal": 4,
       "teaching": 6
     },
     "byStatus": {
       "beta": 1,
-      "live": 13
+      "live": 12
     }
   },
   "scripts": [
@@ -326,68 +326,6 @@
       "noframes": false
     },
     {
-      "id": "chatgpt-exporter",
-      "name": "ChatGPT Exporter",
-      "installedName": "ChatGPT Exporter 2.32.3",
-      "version": "2.32.3",
-      "description": "Easily export the whole ChatGPT conversation history for further analysis or sharing.",
-      "author": "pionxzh",
-      "namespace": "pionxzh",
-      "category": "gpt",
-      "role": "personal",
-      "status": "live",
-      "tags": [
-        "backup",
-        "chatgpt",
-        "conversations",
-        "export",
-        "history"
-      ],
-      "note": "Third-party MIT-licensed userscript by pionxzh.",
-      "file": "scripts/gpt/chatgpt-exporter.user.js",
-      "installUrl": "https://raw.githubusercontent.com/rubberduckinatruck/tamper-control-center-v2/main/scripts/gpt/chatgpt-exporter.user.js",
-      "updateUrl": "https://raw.githubusercontent.com/rubberduckinatruck/tamper-control-center-v2/main/scripts/gpt/chatgpt-exporter.user.js",
-      "matches": [
-        "https://chat.openai.com/",
-        "https://chat.openai.com/?*",
-        "https://chat.openai.com/c/*",
-        "https://chat.openai.com/g/*",
-        "https://chat.openai.com/gpts",
-        "https://chat.openai.com/gpts/*",
-        "https://chat.openai.com/share/*",
-        "https://chat.openai.com/share/*/continue",
-        "https://chatgpt.com/",
-        "https://chatgpt.com/?*",
-        "https://chatgpt.com/c/*",
-        "https://chatgpt.com/g/*",
-        "https://chatgpt.com/gpts",
-        "https://chatgpt.com/gpts/*",
-        "https://chatgpt.com/share/*",
-        "https://chatgpt.com/share/*/continue",
-        "https://new.oaifree.com/",
-        "https://new.oaifree.com/?model=*",
-        "https://new.oaifree.com/c/*",
-        "https://new.oaifree.com/g/*",
-        "https://new.oaifree.com/gpts",
-        "https://new.oaifree.com/gpts/*",
-        "https://new.oaifree.com/share/*",
-        "https://new.oaifree.com/share/*/continue"
-      ],
-      "includes": [],
-      "excludes": [],
-      "grants": [
-        "GM_deleteValue",
-        "GM_getValue",
-        "GM_setValue",
-        "unsafeWindow"
-      ],
-      "requires": [
-        "https://cdn.jsdelivr.net/npm/jszip@3.9.1/dist/jszip.min.js"
-      ],
-      "runAt": "document-end",
-      "noframes": false
-    },
-    {
       "id": "chatgpt-project-chat-archiver",
       "name": "ChatGPT Project Chat Archiver",
       "installedName": "ARCHIVE chats - v2 ChatGPT Project Chat Archiver",
@@ -570,5 +508,5 @@
       "noframes": true
     }
   ],
-  "migrationNotice": "13 userscripts are awaiting valid metadata and were skipped."
+  "migrationNotice": "14 userscripts are awaiting valid metadata and were skipped."
 }
