@@ -1,20 +1,11 @@
 // ==UserScript==
-// @name               ChatGPT Exporter 2.32.3
-// @namespace          pionxzh
-// @version            2.32.3
-// @author             pionxzh
+// @name               ChatGPT Exporter 2.32.3.2
+// @namespace          big-poppa
+// @version            2.32.32
+// @author             Big Poppa
 // @description        Easily export the whole ChatGPT conversation history for further analysis or sharing.
 // @license            MIT
 // @icon               https://chat.openai.com/favicon.ico
-//
-// @cc-id              chatgpt-exporter
-// @cc-display-name    ChatGPT Exporter
-// @cc-category        gpt
-// @cc-role            personal
-// @cc-status          live
-// @cc-tags            chatgpt, conversations, history, export, backup
-// @cc-note            Third-party MIT-licensed userscript by pionxzh.
-//
 // @match              https://chat.openai.com/
 // @match              https://chat.openai.com/?*
 // @match              https://chat.openai.com/c/*
@@ -45,13 +36,7 @@
 // @grant              GM_setValue
 // @grant              unsafeWindow
 // @run-at             document-end
-//
-// @updateURL          https://raw.githubusercontent.com/rubberduckinatruck/tamper-control-center-v2/main/scripts/gpt/chatgpt-exporter.user.js
-// @downloadURL        https://raw.githubusercontent.com/rubberduckinatruck/tamper-control-center-v2/main/scripts/gpt/chatgpt-exporter.user.js
 // ==/UserScript==
-
-
-
 
 (e=>{const n=document.createElement("style");n.textContent=e,document.head.append(n),setInterval(()=>{n.isConnected||document.head.append(n)},300)})(` .CheckBoxLabel {
     position: relative;
@@ -1326,9 +1311,52 @@ html {
     };
     return memorized;
   }
+
+
+
+// ============================================================================
+// SECTION: CHATGPT API ENDPOINTS
+// Conversation, project, file, session, and account API routes.
+// ============================================================================
+
+
+
+
+
+
+
   const sessionApi = _default(baseUrl, "/api/auth/session");
   const conversationApi = (id) => _default(apiUrl, "/conversation/:id", { id });
-  const conversationsApi = (offset, limit) => _default(apiUrl, "/conversations", { offset, limit });
+
+
+
+
+
+
+// ===== BIG POPPA PATCH: ARCHIVED CONVERSATION LIST SUPPORT — START =====
+const conversationsApi = (offset, limit, isArchived = false) => _default(
+  apiUrl,
+  "/conversations",
+  {
+    offset,
+    limit,
+    order: "updated",
+    is_archived: isArchived
+  }
+);
+// ===== BIG POPPA PATCH: ARCHIVED CONVERSATION LIST SUPPORT — END =====
+
+
+
+
+
+
+
+
+
+
+
+
   const fileDownloadApi = (id) => _default(apiUrl, "/files/download/:id", { id, post_id: "", inline: false });
   const projectsApi = (cursor) => _default(apiUrl, "/gizmos/snorlax/sidebar", { conversations_per_gizmo: 0, cursor });
   const projectConversationsApi = (gizmo, cursor, limit) => _default(apiUrl, "/gizmos/:gizmo/conversations", { gizmo, cursor, limit });
@@ -1392,6 +1420,26 @@ html {
       })
     ]);
   }
+
+
+
+
+// ============================================================================
+// SECTION: CONVERSATION & PROJECT FETCHING
+// Fetches individual chats, projects, project chats, and paginated chat lists.
+// ============================================================================
+
+
+
+
+
+
+
+
+
+
+
+
   async function fetchConversation(chatId, shouldReplaceAssets) {
     if (chatId.startsWith("__share__")) {
       const id = chatId.replace("__share__", "");
@@ -1424,6 +1472,29 @@ html {
     }
     return allItems.map((gizmo) => gizmo.gizmo.gizmo);
   }
+
+
+
+
+
+
+// ===== BIG POPPA PATCH: ARCHIVED CONVERSATION FETCHING — START =====
+async function fetchArchivedConversations(offset = 0, limit = 100) {
+  const url = conversationsApi(offset, limit, true);
+  return fetchApi(url);
+}
+// ===== BIG POPPA PATCH: ARCHIVED CONVERSATION FETCHING — END =====
+
+
+
+
+
+
+
+
+
+
+
   async function fetchConversations(offset = 0, limit = 20, project = null) {
     if (Array.isArray(project)) {
       const projectList = project.filter(Boolean);
@@ -1679,6 +1750,26 @@ html {
     "gpt-5": "GPT-5",
     "text-davinci-002": "GPT-3.5"
   };
+
+
+
+
+
+// ============================================================================
+// SECTION: CONVERSATION PROCESSING
+// Converts raw ChatGPT conversation data into the exporter's internal format.
+// ============================================================================
+
+
+
+
+
+
+
+
+
+
+
   function processConversation(conversation, options) {
     var _a;
     const title2 = conversation.title || "ChatGPT Conversation";
@@ -8536,7 +8627,7 @@ html {
     "Load more conversations": "Load {{n}} more",
     "Load more conversations remaining": "Load {{n}} more · {{remaining}} left"
   };
-  
+
   class GMStorage {
     static get(key2) {
       const item = _GM_getValue(key2, "");
@@ -21190,6 +21281,24 @@ ${content2.text}
     downloadFile(buildJsonBatchFileName(projectName, partInfo), "application/json", content2);
     return true;
   }
+
+
+
+
+// ============================================================================
+// SECTION: BULK EXPORT IMPLEMENTATIONS
+// Creates bulk JSON, Markdown, and HTML downloads from loaded conversations.
+// ============================================================================
+
+
+
+
+
+
+
+
+
+
   async function exportAllToJson(fileNameFormat, apiConversations, _metaList, projectName, partIndex, totalParts) {
     const zip = new JSZip();
     if (currentPartialExportManifest) {
@@ -21294,19 +21403,24 @@ ${_metaList.join("\n")}
 ---
 
 ` : "";
-    const enableTimestamp = ScriptStorage.get(KEY_TIMESTAMP_ENABLED) ?? false;
-    const timeStampMarkdown = ScriptStorage.get(KEY_TIMESTAMP_MARKDOWN) ?? false;
-    const timeStamp24H = ScriptStorage.get(KEY_TIMESTAMP_24H) ?? false;
     const content2 = conversationNodes.map(({ message, thinking }) => {
       if (!message || !message.content) return null;
       if (shouldSkipMessageInExport(message)) return null;
       const timestamp2 = (message == null ? void 0 : message.create_time) ?? "";
-      const showTimestamp = enableTimestamp && timeStampMarkdown && timestamp2;
-      let timestampHtml = "";
-      if (showTimestamp) {
+      let timestampMarkdown = "";
+      if (timestamp2) {
         const date = new Date(timestamp2 * 1e3);
-        const conversationTime = date.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: !timeStamp24H });
-        timestampHtml = `<time datetime="${date.toISOString()}" title="${date.toLocaleString()}">${conversationTime}</time>
+        const sentAt = date.toLocaleString("en-US", {
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+          hour12: false,
+          timeZoneName: "short"
+        });
+        timestampMarkdown = `Sent: ${sentAt}
 
 `;
       }
@@ -21339,8 +21453,8 @@ ${_metaList.join("\n")}
       }
       const postProcess = (input) => postSteps.reduce((acc, fn2) => fn2(acc), input);
       const content22 = transformContent$1(message.content, message.metadata, postProcess);
-      return `#### ${author}:
-${timestampHtml}${thinkingBlock}${content22}`;
+        return `#### ${author}:
+${timestampMarkdown}${thinkingBlock}${content22}`;
     }).filter(Boolean).join("\n\n");
     const markdown = `${frontMatter}# ${title2}
 
@@ -21432,7 +21546,7 @@ ${content2.text}
 \`\`\`` || "";
       case "execution_output":
         if ((_b = metadata == null ? void 0 : metadata.aggregate_result) == null ? void 0 : _b.messages) {
-          return metadata.aggregate_result.messages.filter((msg) => msg.message_type === "image").map((msg) => `![image](${msg.image_url})`).join("\n");
+         return metadata.aggregate_result.messages.filter((msg) => msg.message_type === "image").map(() => "[image omitted from Markdown export]").join("\n");
         }
         return postProcess(`Result:
 \`\`\`
@@ -21452,7 +21566,7 @@ ${content2.text}
       case "multimodal_text": {
         return ((_d = content2.parts) == null ? void 0 : _d.map((part) => {
           if (typeof part === "string") return postProcess(part);
-          if (part.content_type === "image_asset_pointer") return `![image](${part.asset_pointer})`;
+          if (part.content_type === "image_asset_pointer") return "[image omitted from Markdown export]";
           if (part.content_type === "audio_transcription") return `[audio] ${part.text}`;
           if (part.content_type === "audio_asset_pointer") return null;
           if (part.content_type === "real_time_user_audio_video_asset_pointer") return null;
@@ -21984,6 +22098,21 @@ ${content2}`;
     resetDefault: () => {
     }
   });
+
+
+
+// ============================================================================
+// SECTION: EXPORTER SETTINGS & PERSISTENT STATE
+// Stored exporter preferences, filename format, timestamps, metadata, etc.
+// ============================================================================
+
+
+
+
+
+
+
+
   const SettingProvider = ({ children }) => {
     const [format, setFormat] = useGMStorage(KEY_FILENAME_FORMAT, defaultFormat);
     const [enableTimestamp, setEnableTimestamp] = useGMStorage(KEY_TIMESTAMP_ENABLED, false);
@@ -22095,6 +22224,26 @@ ${content2}`;
       return title2.toLowerCase().includes(lower);
     }
   }
+
+
+
+
+
+
+// ============================================================================
+// SECTION: PROJECT & CONVERSATION SELECTORS
+// UI for choosing projects and individual conversations in Bulk Export.
+// ============================================================================
+
+
+
+
+
+
+
+
+
+
   const ProjectSelect = ({ projects, selected, setSelected, disabled, loading, projectCounts = {} }) => {
     const { t: t2 } = useTranslation();
     const selectedValues = Array.isArray(selected) ? selected : selected ? [selected] : [];
@@ -22115,10 +22264,16 @@ ${content2}`;
               const vals = Array.from(e2.currentTarget.selectedOptions).map((o3) => o3.value).filter(Boolean);
               setSelected(vals);
             },
-            children: [
-              /* @__PURE__ */ o$8("option", { value: "", children: t2("All conversations") }),
-              projects.map((project) => /* @__PURE__ */ o$8("option", { value: project.id, children: formatProjectNameWithCount(project, projectCounts) }, project.id))
-            ]
+            // ===== BIG POPPA PATCH: NOT-IN-PROJECT SELECTOR — START =====
+              children: [
+                  /* @__PURE__ */ o$8("option", { value: "", children: t2("All conversations") }),
+                  /* @__PURE__ */ o$8("option", { value: "__NO_PROJECT__", children: t2("(no project)") }),
+                  projects.map((project) => /* @__PURE__ */ o$8("option", { value: project.id, children: formatProjectNameWithCount(project, projectCounts) }, project.id))
+              ]
+// ===== BIG POPPA PATCH: NOT-IN-PROJECT SELECTOR — END =====
+
+
+
           }
         )
       ] })
@@ -22363,6 +22518,27 @@ ${content2}`;
       ] })
     ] });
   };
+
+
+
+
+
+
+// ============================================================================
+// SECTION: BULK EXPORT — CORE DIALOG LOGIC
+// Loads projects/chats, manages selections, filtering, batching, and exports.
+// PRIMARY PATCH AREA for Chat Index and "Not in a Project" functionality.
+// ============================================================================
+
+
+
+
+
+
+
+
+
+
   const DialogContent = ({ format }) => {
     const { t: t2 } = useTranslation();
     const { enableMeta, exportMetaList, exportAllLimit } = useSettingContext();
@@ -22390,7 +22566,13 @@ ${content2}`;
     const [error2, setError] = h$4("");
     const [processing, setProcessing] = h$4(false);
     const [selected, setSelected] = h$4([]);
-    const [exportType, setExportType] = h$4("JSON (ZIP)");
+
+
+    // ===== BIG POPPA PATCH: DEFAULT BULK FORMAT — START =====
+      const [exportType, setExportType] = h$4("Markdown");
+    // ===== BIG POPPA PATCH: DEFAULT BULK FORMAT — END =====
+
+
     const disabled = processing || !!error2 || selected.length === 0;
     const [hasMore, setHasMore] = h$4(false);
     const [loadingMore, setLoadingMore] = h$4(false);
@@ -22615,6 +22797,15 @@ ${content2}`;
       });
       archiveQueue.start();
     }, [disabled, selected, archiveQueue, t2]);
+
+
+
+
+
+
+
+
+
     p$6(() => {
       const genRef = fetchGenRef;
       return () => {
@@ -22640,16 +22831,34 @@ ${content2}`;
       setHasMore(false);
       setTotalAvailable(null);
       setLoading(true);
-      fetchAllConversations(
-        selectedProjectId,
-        exportAllLimit,
-        (batch) => {
-          if (alive()) setApiConversations((prev) => [...prev, ...batch]);
-        },
-        (hasMore2) => {
-          if (alive()) setHasMore(hasMore2);
-        }
-      ).then((loadedConversations) => {
+
+
+
+// ===== BIG POPPA PATCH: NOT-IN-PROJECT FILTER — START =====
+const noProjectSelected = Array.isArray(selectedProjectId) && selectedProjectId.includes("__NO_PROJECT__");
+const conversationSource = noProjectSelected ? null : selectedProjectId;
+
+fetchAllConversations(
+  conversationSource,
+  exportAllLimit,
+  (batch) => {
+    if (!alive()) return;
+    const filteredBatch = noProjectSelected
+      ? batch.filter((c2) => !c2.gizmo_id)
+      : batch;
+    setApiConversations((prev) => [...prev, ...filteredBatch]);
+  },
+  (hasMore2) => {
+    if (alive()) setHasMore(hasMore2);
+  }
+).then((loadedConversations) => {
+  if (noProjectSelected && Array.isArray(loadedConversations)) {
+    loadedConversations = loadedConversations.filter((c2) => !c2.gizmo_id);
+  }
+// ===== BIG POPPA PATCH: NOT-IN-PROJECT FILTER — END =====
+
+
+
         if (!alive()) return;
         const ids = Array.isArray(selectedProjectId) ? selectedProjectId.filter(Boolean) : selectedProjectId ? [selectedProjectId] : [];
         if (ids.length > 0 && Array.isArray(loadedConversations)) {
@@ -22679,8 +22888,25 @@ ${content2}`;
       if (loadingMore) return;
       setLoadingMore(true);
       try {
-        const page = await fetchConversationsPage(selectedProjectId, apiConversations.length, EXPORT_OPERATION_BATCH);
-        setApiConversations((prev) => [...prev, ...page.items]);
+
+
+        // ===== BIG POPPA PATCH: NOT-IN-PROJECT LOAD MORE — START =====
+const noProjectSelected = Array.isArray(selectedProjectId) && selectedProjectId.includes("__NO_PROJECT__");
+const page = await fetchConversationsPage(
+  noProjectSelected ? null : selectedProjectId,
+  apiConversations.length,
+  EXPORT_OPERATION_BATCH
+);
+const pageItems = noProjectSelected
+  ? page.items.filter((c2) => !c2.gizmo_id)
+  : page.items;
+setApiConversations((prev) => [...prev, ...pageItems]);
+// ===== BIG POPPA PATCH: NOT-IN-PROJECT LOAD MORE — END =====
+
+
+
+
+
         if (page.total !== null) setTotalAvailable(page.total);
         setHasMore(
           page.items.length >= EXPORT_OPERATION_BATCH && (page.total === null || apiConversations.length + page.items.length < page.total)
@@ -22691,6 +22917,281 @@ ${content2}`;
         setLoadingMore(false);
       }
     }, [loadingMore, apiConversations.length, selectedProjectId]);
+
+
+
+
+// ===== BIG POPPA PATCH: COMPLETE ACTIVE CHAT INDEX — START =====
+const CHAT_INDEX_PAGE_SIZE = 100;
+
+const [chatIndexConversations, setChatIndexConversations] = h$4([]);
+const [archivedChatIndexConversations, setArchivedChatIndexConversations] = h$4([]);
+const [chatIndexing, setChatIndexing] = h$4(false);
+const [archivedChatIndexing, setArchivedChatIndexing] = h$4(false);
+const [chatIndexProgress, setChatIndexProgress] = h$4({
+  loaded: 0,
+  total: null
+});
+const [chatIndexError, setChatIndexError] = h$4("");
+
+const indexAllActiveChats = T$4(async () => {
+  if (chatIndexing) return;
+
+  setChatIndexing(true);
+  setChatIndexError("");
+  setChatIndexConversations([]);
+  setChatIndexProgress({
+    loaded: 0,
+    total: null
+  });
+
+  try {
+    const indexed = [];
+    const seen = /* @__PURE__ */ new Set();
+
+    let offset = 0;
+    let total = null;
+
+    while (true) {
+      const page = await fetchConversationsPage(
+        null,
+        offset,
+        CHAT_INDEX_PAGE_SIZE
+      );
+
+      const items = Array.isArray(page?.items) ? page.items : [];
+
+      for (const conversation of items) {
+        if (!conversation?.id || seen.has(conversation.id)) continue;
+
+        seen.add(conversation.id);
+        indexed.push(conversation);
+      }
+
+      if (page?.total !== null && page?.total !== void 0) {
+        const parsedTotal = Number(page.total);
+        if (Number.isFinite(parsedTotal)) {
+          total = parsedTotal;
+        }
+      }
+
+      setChatIndexProgress({
+        loaded: indexed.length,
+        total
+      });
+
+      if (items.length === 0) break;
+
+      offset += items.length;
+
+      if (total !== null && offset >= total) break;
+
+      if (items.length < CHAT_INDEX_PAGE_SIZE && total === null) break;
+
+      await sleep(200);
+    }
+
+    setChatIndexConversations(indexed);
+
+    setChatIndexProgress({
+      loaded: indexed.length,
+      total: total ?? indexed.length
+    });
+  } catch (err) {
+    console.error("Chat Index error:", err);
+    setChatIndexError(err?.message || "Failed to index conversations");
+  } finally {
+    setChatIndexing(false);
+  }
+}, [chatIndexing]);
+
+
+
+
+
+
+const indexAllArchivedChats = T$4(async () => {
+  if (archivedChatIndexing) return;
+
+  setArchivedChatIndexing(true);
+  setChatIndexError("");
+  setArchivedChatIndexConversations([]);
+
+  try {
+    const indexed = [];
+    const seen = /* @__PURE__ */ new Set();
+
+    let offset = 0;
+    let total = null;
+
+    while (true) {
+      const page = await fetchArchivedConversations(
+        offset,
+        CHAT_INDEX_PAGE_SIZE
+      );
+
+      const items = Array.isArray(page?.items) ? page.items : [];
+
+      for (const conversation of items) {
+        if (!conversation?.id || seen.has(conversation.id)) continue;
+
+        seen.add(conversation.id);
+        indexed.push(conversation);
+      }
+
+      if (page?.total !== null && page?.total !== void 0) {
+        const parsedTotal = Number(page.total);
+        if (Number.isFinite(parsedTotal)) {
+          total = parsedTotal;
+        }
+      }
+
+      setChatIndexProgress({
+        loaded: indexed.length,
+        total
+      });
+
+      if (items.length === 0) break;
+
+      offset += items.length;
+
+      if (total !== null && offset >= total) break;
+
+      if (items.length < CHAT_INDEX_PAGE_SIZE && total === null) break;
+
+      await sleep(200);
+    }
+
+    setArchivedChatIndexConversations(indexed);
+
+    setChatIndexProgress({
+      loaded: indexed.length,
+      total: total ?? indexed.length
+    });
+  } catch (err) {
+    console.error("Archived Chat Index error:", err);
+    setChatIndexError(
+      err?.message || "Failed to index archived conversations"
+    );
+  } finally {
+    setArchivedChatIndexing(false);
+  }
+}, [archivedChatIndexing]);
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+const downloadCompleteChatIndex = T$4(() => {
+  if (chatIndexConversations.length === 0) return;
+
+  const projectNameById = new Map(
+    projects.map((project) => [
+      project.id,
+      project?.display?.name || "Untitled Project"
+    ])
+  );
+
+  const csvEscape = (value) => {
+    const text2 = value == null ? "" : String(value);
+    return `"${text2.replace(/"/g, '""')}"`;
+  };
+
+  const rows = chatIndexConversations.map((conversation) => {
+    const projectName = conversation.gizmo_id
+      ? projectNameById.get(conversation.gizmo_id) || conversation.gizmo_id
+      : "(no project)";
+
+    return [
+      conversation.title || "Untitled Conversation",
+      projectName,
+      conversation.create_time || "",
+      conversation.update_time || "",
+      `${baseUrl}/c/${conversation.id}`
+    ].map(csvEscape).join(",");
+  });
+
+  const csv = [
+    ["Title", "Project", "Created", "Updated", "URL"]
+      .map(csvEscape)
+      .join(","),
+    ...rows
+  ].join("\n");
+
+  downloadFile(
+    `ChatGPT Chat Index - ${chatIndexConversations.length} active chats.csv`,
+    "text/csv;charset=utf-8",
+    "\uFEFF" + csv
+  );
+}, [chatIndexConversations, projects]);
+
+// ===== BIG POPPA PATCH: COMPLETE ACTIVE CHAT INDEX — END =====
+
+
+
+
+
+// ===== BIG POPPA PATCH: ARCHIVED CHAT INDEX DOWNLOAD — START =====
+const downloadArchivedChatIndex = T$4(() => {
+  if (archivedChatIndexConversations.length === 0) return;
+
+  const projectNameById = new Map(
+    projects.map((project) => [
+      project.id,
+      project?.display?.name || "Untitled Project"
+    ])
+  );
+
+  const csvEscape = (value) => {
+    const text2 = value == null ? "" : String(value);
+    return `"${text2.replace(/"/g, '""')}"`;
+  };
+
+  const rows = archivedChatIndexConversations.map((conversation) => {
+    const projectName = conversation.gizmo_id
+      ? projectNameById.get(conversation.gizmo_id) || conversation.gizmo_id
+      : "(no project)";
+
+    return [
+      conversation.title || "Untitled Conversation",
+      projectName,
+      "Archived",
+      conversation.create_time || "",
+      conversation.update_time || "",
+      `${baseUrl}/c/${conversation.id}`
+    ].map(csvEscape).join(",");
+  });
+
+  const csv = [
+    ["Title", "Project", "Status", "Created", "Updated", "URL"]
+      .map(csvEscape)
+      .join(","),
+    ...rows
+  ].join("\n");
+
+  downloadFile(
+    `ChatGPT Archived Chat Index - ${archivedChatIndexConversations.length} chats.csv`,
+    "text/csv;charset=utf-8",
+    "\uFEFF" + csv
+  );
+}, [archivedChatIndexConversations, projects]);
+// ===== BIG POPPA PATCH: ARCHIVED CHAT INDEX DOWNLOAD — END =====
+
+
+
+
+
+
     const totalBatches = Math.ceil(selected.length / EXPORT_OPERATION_BATCH) || 1;
     const [probeStatus, setProbeStatus] = h$4(null);
     const [probeRetryAfterSecs, setProbeRetryAfterSecs] = h$4();
@@ -22795,6 +23296,95 @@ ${content2}`;
           }
         ),
         /* @__PURE__ */ o$8("div", { className: "flex flex-grow" }),
+
+
+// ===== BIG POPPA PATCH: COMPLETE CHAT INDEX BUTTONS — START =====
+/* @__PURE__ */ o$8(
+  "button",
+  {
+    className: "Button neutral",
+    disabled: processing || chatIndexing,
+    onClick: indexAllActiveChats,
+    title: "Index every active ChatGPT conversation using lightweight conversation-list requests",
+    children: chatIndexing
+      ? chatIndexProgress.total !== null
+        ? `Indexing ${chatIndexProgress.loaded} / ${chatIndexProgress.total}`
+        : `Indexing ${chatIndexProgress.loaded}...`
+      : chatIndexConversations.length > 0
+        ? `Re-index Active Chats (${chatIndexConversations.length})`
+        : "Index All Active Chats"
+  }
+),
+
+chatIndexConversations.length > 0 && !chatIndexing && /* @__PURE__ */ o$8(
+  "button",
+  {
+    className: "Button neutral",
+    disabled: processing,
+    onClick: downloadCompleteChatIndex,
+    title: `Download all ${chatIndexConversations.length} indexed active chats`,
+    children: `Download Index (${chatIndexConversations.length})`
+  }
+),
+
+
+
+
+
+
+/* @__PURE__ */ o$8(
+  "button",
+  {
+    className: "Button neutral",
+    disabled: processing || archivedChatIndexing,
+    onClick: indexAllArchivedChats,
+    title: "Index every archived ChatGPT conversation using lightweight conversation-list requests",
+    children: archivedChatIndexing
+      ? `Indexing Archived ${chatIndexProgress.loaded}${chatIndexProgress.total !== null ? ` / ${chatIndexProgress.total}` : "..."}`
+      : archivedChatIndexConversations.length > 0
+        ? `Re-index Archived Chats (${archivedChatIndexConversations.length})`
+        : "Index Archived Chats"
+  }
+),
+
+
+// ===== BIG POPPA PATCH: COMPLETE CHAT INDEX BUTTONS — END =====
+
+
+archivedChatIndexConversations.length > 0 && !archivedChatIndexing && /* @__PURE__ */ o$8(
+  "button",
+  {
+    className: "Button neutral",
+    disabled: processing,
+    onClick: downloadArchivedChatIndex,
+    title: `Download all ${archivedChatIndexConversations.length} archived chats`,
+    children: `Download Archived Index (${archivedChatIndexConversations.length})`
+  }
+),
+
+
+
+
+
+// ===== BIG POPPA PATCH: CHAT INDEX STATUS — START =====
+chatIndexError && /* @__PURE__ */ o$8(
+  "span",
+  {
+    className: "text-xs text-red-500",
+    children: `Chat Index error: ${chatIndexError}`
+  }
+),
+// ===== BIG POPPA PATCH: CHAT INDEX STATUS — END =====
+
+
+
+
+
+
+
+
+
+
         /* @__PURE__ */ o$8("button", { className: "Button red", disabled: disabled || exportSource === "Local", onClick: archiveAll, children: t2("Archive") }),
         /* @__PURE__ */ o$8("button", { className: "Button red", disabled: disabled || exportSource === "Local", onClick: deleteAll, children: t2("Delete") }),
         /* @__PURE__ */ o$8("button", { className: "Button green", disabled, onClick: exportAll, children: t2("Export") })
@@ -22893,6 +23483,18 @@ ${content2}`;
       ] }) : /* @__PURE__ */ o$8($5d3850c4d0b4e6c7$export$f39c2d165cd861fe, { asChild: true, children: /* @__PURE__ */ o$8("button", { className: "IconButton CloseButton", "aria-label": "Close", children: /* @__PURE__ */ o$8(IconCross, {}) }) })
     ] });
   };
+
+
+
+// ============================================================================
+// SECTION: BULK EXPORT — DIALOG WRAPPER
+// Opens/closes the Bulk Export interface and protects active export operations.
+// ============================================================================
+
+
+
+
+
   const ExportDialog = ({ format, open, onOpenChange, children }) => {
     const guardClose = (e2) => {
       if (exportingRef.current) e2.preventDefault();
@@ -23597,6 +24199,16 @@ ${content2}`;
       }
     );
   };
+
+
+
+// ============================================================================
+// SECTION: MAIN EXPORTER MENU
+// Main ChatGPT Exporter controls and entry points for individual/bulk exports.
+// ============================================================================
+
+
+
   function MenuInner({ container }) {
     const { t: t2 } = useTranslation();
     const [open, setOpen] = h$4(false);
@@ -23793,41 +24405,119 @@ ${content2}`;
       /* @__PURE__ */ o$8(Divider, {})
     ] });
   }
-  function Menu({ container }) {
+    function Menu({ container }) {
     return /* @__PURE__ */ o$8(SettingProvider, { children: /* @__PURE__ */ o$8(MenuInner, { container }) });
   }
   main();
-  function main() {
+
+
+
+
+// ============================================================================
+// SECTION: SCRIPT BOOTSTRAP & CHATGPT UI INJECTION
+// Initializes the exporter and injects its interface into ChatGPT.
+// ============================================================================
+
+
+
+
+function main() {
     onloadSafe(() => {
       console.log("[Exporter] Loaded");
-      const styleEl = document.createElement("style");
-      styleEl.id = "sentinel-css";
+        const styleEl = document.createElement("style");
+        styleEl.id = "sentinel-css";
+        styleEl.textContent = `
+          .chatgpt-exporter-floating {
+            position: fixed;
+            right: 16px;
+            bottom: 84px;
+            z-index: 2147483647;
+            color: var(--ce-text-primary);
+            background: var(--ce-menu-primary);
+            border: 1px solid var(--ce-border-light);
+            border-radius: 12px;
+            box-shadow: 0 12px 34px rgba(0, 0, 0, 0.22);
+            overflow: visible;
+          }
+          .chatgpt-exporter-floating .menu-item {
+            height: 44px;
+            min-width: 44px;
+            margin: 0 !important;
+            padding: 0 14px;
+            background: var(--ce-menu-primary);
+            border: 0;
+            border-radius: 12px;
+            white-space: nowrap;
+          }
+          .chatgpt-exporter-floating .h-px {
+            display: none;
+          }
+          @media (max-width: 767px) {
+            .chatgpt-exporter-floating {
+              right: 12px;
+              bottom: 72px;
+            }
+            .chatgpt-exporter-floating .menu-item {
+              max-width: calc(100vw - 24px);
+            }
+          }
+        `;
       document.head.append(styleEl);
+
       const injectionMap = /* @__PURE__ */ new Map();
+
+      const isUsableInjectionTarget = (target) => {
+        if (!target || !target.isConnected) return false;
+        if (target.closest('[aria-hidden="true"], [data-aria-hidden="true"]')) return false;
+        return true;
+      };
+
+      const ensureFloatingMenu = () => {
+        const existing = document.getElementById("chatgpt-exporter-floating-menu");
+        if (existing) return existing;
+        const container = getMenuContainer();
+        container.id = "chatgpt-exporter-floating-menu";
+        container.classList.add("chatgpt-exporter-floating");
+        document.body.append(container);
+        return container;
+      };
+
       const injectNavMenu = (target) => {
+        if (!isUsableInjectionTarget(target)) return;
         if (injectionMap.has(target)) return;
         console.log("[Exporter] Injecting nav", target);
         const container = getMenuContainer();
         injectionMap.set(target, container);
         target.before(container);
       };
-      const selector = '[data-testid="accounts-profile-button"]';
-      sentinel.on("selector", injectNavMenu);
+
+      ensureFloatingMenu();
+
+      const selector = '[data-testid="accounts-profile-button"], button[aria-label="Open profile menu"]';
+      sentinel.on(selector, injectNavMenu);
+
       setInterval(() => {
+        ensureFloatingMenu();
+
         injectionMap.forEach((container, target) => {
-          if (!target.isConnected) {
+          if (!target.isConnected || !isUsableInjectionTarget(target)) {
             container.remove();
             injectionMap.delete(target);
           }
         });
-        const targets = Array.from(document.querySelectorAll(selector)).filter((target) => !injectionMap.has(target));
+
+        const targets = Array.from(document.querySelectorAll(selector)).filter(
+          (target) => isUsableInjectionTarget(target) && !injectionMap.has(target)
+        );
         targets.forEach(injectNavMenu);
       }, 1e3);
+
       if (isSharePage()) {
         sentinel.on(`div[role="presentation"] > .w-full > div >.flex.w-full`, (target) => {
           target.prepend(getMenuContainer());
         });
       }
+
       let chatId = "";
       sentinel.on('[role="presentation"]', async () => {
         const currentChatId = getChatIdFromUrl();
