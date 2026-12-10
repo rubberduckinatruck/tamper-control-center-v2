@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name             GAS File Script Importer
 // @namespace        https://tampermonkey.net/
-// @version          1.7.2
-// @description      Import local .gs, .js, .html, .htm, and .txt files into Google Apps Script using a verified sequential state machine.
-// @author           Big Poppa
+// @version          1.7.3
+// @description      Updated to work after Google changed the editor component library and no longer matched up with the tool. Import local .gs, .js, .html, .htm, and .txt files into Google Apps Script using a verified sequential state machine.
+// @author           gturnbull
 //
 // @cc-id            gas-file-script-importer
 // @cc-display-name  Google Apps Script File Importer
@@ -39,7 +39,7 @@
   // ==========================================================================
 
   const CONFIG = Object.freeze({
-    VERSION: '1.7.2',
+    VERSION: '1.7.3',
 
     IDS: Object.freeze({
       PANEL: 'tm-gas-importer-panel',
@@ -65,23 +65,22 @@
         'ul[role="listbox"][aria-label="Project files"]',
 
       PROJECT_ROW:
-        'ul[role="listbox"][aria-label="Project files"] > ' +
-        'li[jsname="CmABtb"][role="option"]',
+        'ul[role="listbox"][aria-label="Project files"] li[role="option"]',
 
       PROJECT_FILENAME:
-        '.dxw0vf',
+        'span.aqdrmf-rymPhb-fpDzbe-fmcmS, [jsname="K4r5Ff"]',
 
       ADD_FILE_BUTTON:
-        '[role="button"][aria-label="Add a file"][aria-haspopup="true"]',
+        'button[aria-label="Add a file"][aria-haspopup], [role="button"][aria-label="Add a file"]',
 
       ADD_MENU:
-        'div[role="menu"][jsowner]',
+        '[role="menu"][aria-label="Add a file"]',
 
       SCRIPT_MENU_ITEM:
-        'span[jsname="j7LFlb"][role="menuitem"][aria-label="Script"]',
+        '[role="menuitem"]',
 
       HTML_MENU_ITEM:
-        'span[jsname="j7LFlb"][role="menuitem"][aria-label="HTML"]',
+        '[role="menuitem"]',
 
       RENAME_INPUT:
         'input.VfPpkd-fmcmS-wGMbrd',
@@ -2099,6 +2098,21 @@
           return false;
         }
 
+        const wantedLabel =
+          record.type === 'HTML'
+            ? 'html'
+            : 'script';
+
+        const itemLabel =
+          normalizeText(
+            item.getAttribute('aria-label') ||
+            item.textContent
+          ).toLowerCase();
+
+        if (itemLabel !== wantedLabel) {
+          return false;
+        }
+
         const menu =
           item.closest(
             CONFIG.SELECTORS.ADD_MENU
@@ -3392,6 +3406,22 @@
         CONFIG.TIMEOUTS.ELEMENT_MS,
         'Apps Script project file list'
       );
+
+      // Fail fast if Google changed the editor markup again.
+      if (
+        !getProjectRows().length ||
+        !findAddFileButton()
+      ) {
+        runDiagnostics();
+
+        throw new ImporterError(
+          PHASES.PREPARE_QUEUE,
+          'Apps Script UI selectors no longer match ' +
+          `(rows: ${getProjectRows().length}, ` +
+          `Add button: ${findAddFileButton() ? 'found' : 'missing'}). ` +
+          'Aborting the queue.'
+        );
+      }
 
       for (
         let index = 0;
