@@ -4,7 +4,6 @@
 // @version      2.5
 // @description  Paste Name | Score/Letter | Comment | Note from Google Sheets and fill the Quick Grade page (letters, Missing/Late, public notes). Includes grade-scale presets, blank-score behavior toggle, diff-based writes, progress, preview, persistence, and colored logs.
 // @author       Big Poppa
-
 //
 // @cc-id            synergy-quick-grade-mapper
 // @cc-display-name  Synergy Quick Grade Mapper
@@ -18,8 +17,8 @@
 // @run-at       document-idle
 // @grant        none
 //
-// @updateURL    https://raw.githubusercontent.com/rubberduckinatruck/tamper-control-center-v2/main/scripts/synergy/synergy-quick-grade-mapper.user.js
-// @downloadURL  https://raw.githubusercontent.com/rubberduckinatruck/tamper-control-center-v2/main/scripts/synergy/synergy-quick-grade-mapper.user.js
+// @updateURL        RAW-GITHUB-URL/scripts/synergy/quick-grade-mapper.user.js
+// @downloadURL      RAW-GITHUB-URL/scripts/synergy/quick-grade-mapper.user.js
 //
 // ==/UserScript==
 
@@ -326,23 +325,44 @@
       let middle = (p.middleTokens || []).join(" ");
       let suffix = p.suffix || "";
 
+
+  /********************************************************************
+   * CUSTOMIZE FOR YOUR OWN STUDENTS
+   ********************************************************************/
       const nicknameMap = {
-        "brionesalcala|ty": "miguel",
-        "willis|sterling": "cj",
-        "hill|randy": "rj",
-        "aphaisuwan|napadsawan": "minnie",
-        "zarling|maxxmillian": "maxx",
-        "good|jonathan": "jj",
-        "le|anh": "alex",
-        "nevarez|daniel": "danielle",
-        "gomez|nathaniel": "nate",
-        "lopezhernandez|alexander": "alex",
-        "stortz|michael": "mikey",
-        "covarrubioiii|paul": "paul",
-        "roman|zohemy": "zoe",
-        "mcdowell|ashlyn": "ash",
-        "McKinney|terry": "trey",
-        "lopez|abigail": "abby"
+        "jamersonhall|jiovani": "jj",
+        "wilson|tasean": "tae",
+        "paredescarrasco|giovanni": "gio",
+        "lyman|adelyne": "addy",
+        "rash|brooklyn": "brook",
+        "rodriguez|josephine": "josie",
+        "deangelo|gabriella": "gabby",
+        "padilla|alexis": "lexi",
+        "phillips|khalie": "khi",
+        "leavitt|kaydence": "kitty",
+        "ortiz|adalie": "adi",
+        "lerman|alexander": "alex",
+        "carrero|juaquin": "j dogg",
+        "montenegrocarrillo|zaydel": "zay",
+        "aldretenova|xavier": "x",
+        "helter|kymber": "kym",
+        "sents|addison": "addie",
+        "dimitrijevic|aleksandar": "alex",
+        "braswell|jaylon": "jay",
+        "sneed|alexander": "alex",
+        "craig|kenneth": "peter",
+        "hawkins|benjamin": "ben",
+        "ramsey|gieer": "gi",
+        "monreal|tyler": "tj",
+        "revels|kelsey": "kelz",
+        "bustamantepeinado|sophia": "sofi",
+        "duenezortiz|giovanni": "gio",
+        "elizalde|livia": "liv",
+        "murillo|gabriel": "gabe",
+        "austin|bralon": "brae",
+        "rosas|adarik": "miguel",
+        "medina|manuel": "manny",
+        "barbett|addison": "addy"
       };
       const nkLast = last.toLowerCase().replace(/[^a-z]/g, "");
       const nkFirst = first.toLowerCase().replace(/[^a-z]/g, "");
