@@ -1,5 +1,5 @@
 // ==UserScript==
-// @name         2.5 UPDATED Synergy Quick Grade Mapper (Score + Missing/Late + Note)
+// @name         Synergy Quick Grade Mapper (Score + Missing/Late + Note)
 // @namespace    https://afsd.edupoint.com/
 // @version      2.5
 // @description  Paste Name | Score/Letter | Comment | Note from Google Sheets and fill the Quick Grade page (letters, Missing/Late, public notes). Includes grade-scale presets, blank-score behavior toggle, diff-based writes, progress, preview, persistence, and colored logs.
