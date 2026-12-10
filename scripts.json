@@ -10,14 +10,14 @@
   },
   "build": {
     "scanned": 27,
-    "published": 13,
-    "skipped": 14,
-    "warnings": 102,
+    "published": 12,
+    "skipped": 15,
+    "warnings": 104,
     "draftsValidated": 0
   },
   "summary": {
-    "total": 13,
-    "current": 13,
+    "total": 12,
+    "current": 12,
     "archived": 0,
     "byCategory": {
       "canva": 1,
@@ -27,17 +27,16 @@
       "google-classroom": 2,
       "gpt": 2,
       "special-education": 1,
-      "synergy": 1,
       "wayground": 1
     },
     "byRole": {
       "development": 3,
       "personal": 4,
-      "teaching": 6
+      "teaching": 5
     },
     "byStatus": {
       "beta": 1,
-      "live": 12
+      "live": 11
     }
   },
   "scripts": [
@@ -437,42 +436,6 @@
       "noframes": false
     },
     {
-      "id": "synergy-quick-grade-mapper",
-      "name": "Synergy Quick Grade Mapper",
-      "installedName": "2.5 UPDATED Synergy Quick Grade Mapper (Score + Missing/Late + Note)",
-      "version": "2.5",
-      "description": "Paste Name | Score/Letter | Comment | Note from Google Sheets and fill the Quick Grade page (letters, Missing/Late, public notes). Includes grade-scale presets, blank-score behavior toggle, diff-based writes, progress, preview, persistence, and colored logs.",
-      "author": "Big Poppa",
-      "namespace": "https://afsd.edupoint.com/",
-      "category": "synergy",
-      "role": "teaching",
-      "status": "live",
-      "tags": [
-        "gradebook",
-        "grading",
-        "late",
-        "missing",
-        "notes",
-        "scores"
-      ],
-      "note": null,
-      "file": "scripts/synergy/synergy-quick-grade-mapper.user.js",
-      "installUrl": "https://raw.githubusercontent.com/rubberduckinatruck/tamper-control-center-v2/main/scripts/synergy/synergy-quick-grade-mapper.user.js",
-      "updateUrl": "https://raw.githubusercontent.com/rubberduckinatruck/tamper-control-center-v2/main/scripts/synergy/synergy-quick-grade-mapper.user.js",
-      "matches": [
-        "https://*.edupoint.com/*",
-        "https://afsd.edupoint.com/*"
-      ],
-      "includes": [],
-      "excludes": [],
-      "grants": [
-        "none"
-      ],
-      "requires": [],
-      "runAt": "document-idle",
-      "noframes": false
-    },
-    {
       "id": "wayground-gradebook-points-extractor",
       "name": "Wayground Gradebook Points Extractor",
       "installedName": "Wayground Gradebook Points Extractor",
@@ -508,5 +471,5 @@
       "noframes": true
     }
   ],
-  "migrationNotice": "14 userscripts are awaiting valid metadata and were skipped."
+  "migrationNotice": "15 userscripts are awaiting valid metadata and were skipped."
 }
