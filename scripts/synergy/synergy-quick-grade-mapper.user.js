@@ -90,6 +90,10 @@
     batchSize: 0
   };
 
+
+    /********************************************************************
+   * CUSTOMIZE FOR YOUR OWN GRADEBOOK COMMENTS
+   ********************************************************************/
   const LETTERS_ALLOWED = ["A+","A","B","C","D","F"];
   const MISSING_TEXT = "Missing";
   const ABSENT_TEXT = "Absent";
