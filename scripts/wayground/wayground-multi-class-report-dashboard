@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         updated Wayground Multi-Class Report Dashboard
 // @namespace    https://wayground.com/
-// @version      1.2.0
-// @description  Combines selected Wayground reports, analyzes students and questions, and exports written responses across classes.
-// @author       Teacher Tool
+// @version      1.3.0
+// @description  Combines selected Wayground reports or every session of one quiz, analyzes students and questions, and exports written responses across classes.
+// @author       Big Poppa
 // @match        https://wayground.com/admin/reports*
 // @match        https://wayground.com/session/admin/reports*
 // @require      https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js
@@ -26,6 +26,8 @@
     overlayId: 'wgmc-overlay',
     styleId: 'wgmc-styles',
     fetchRetries: 2,
+    listPageSize: 50,
+    listMaxPages: 100,
     storage: {
       roster: 'wgmc-roster-v1',
       aliases: 'wgmc-aliases-v1',
@@ -1780,6 +1782,606 @@
     panel.append(body);
   }
 
+  const GAMES_URL = 'https://wayground.com/_gameapi/main/public/v1/games';
+
+  const GAME_STATES = [
+    'completed',
+    'running',
+    'waiting',
+    'stopped',
+    'scheduled',
+    'paused',
+    'archived',
+  ];
+
+  const GAME_STATE_LABELS = {
+    completed: 'Completed',
+    running: 'Running',
+    waiting: 'Waiting',
+    stopped: 'Stopped',
+    scheduled: 'Scheduled',
+    paused: 'Paused',
+    archived: 'Archived',
+  };
+
+  let quizPickerCache = null;
+
+  function gamesListUrl(from, size, quizIds = []) {
+    const params = new URLSearchParams({
+      query: '',
+      from: String(from),
+      size: String(size),
+      filterList: JSON.stringify({
+        gameState: GAME_STATES,
+        quizId: quizIds,
+      }),
+      groupIds: '[]',
+      rangeFilter: JSON.stringify({
+        createdAt: { from: null, to: null },
+      }),
+      hostedBy: '[]',
+      mock: 'false',
+    });
+
+    return `${GAMES_URL}?${params.toString()}`;
+  }
+
+  async function fetchGamesPage(from, size, quizIds = []) {
+    let lastError;
+
+    for (
+      let attempt = 0;
+      attempt <= CONFIG.fetchRetries;
+      attempt += 1
+    ) {
+      try {
+        const response = await fetch(
+          gamesListUrl(from, size, quizIds),
+          {
+            method: 'GET',
+            credentials: 'include',
+            headers: { Accept: 'application/json' },
+          },
+        );
+
+        if (!response.ok) {
+          throw new Error(
+            `Wayground reports list returned HTTP ${response.status}.`,
+          );
+        }
+
+        const payload = await response.json();
+
+        if (
+          payload?.success === false
+          || !Array.isArray(payload?.data?.games)
+        ) {
+          throw new Error(
+            'Wayground returned an unexpected reports-list format.',
+          );
+        }
+
+        return {
+          total: asNumber(
+            payload.data.totalGames,
+            payload.data.games.length,
+          ),
+          games: payload.data.games,
+        };
+      } catch (error) {
+        lastError = error;
+
+        if (attempt < CONFIG.fetchRetries) {
+          await delay(500 * (attempt + 1));
+        }
+      }
+    }
+
+    throw lastError;
+  }
+
+  async function fetchAllSessions(quizIds = [], onProgress = null) {
+    const sessions = new Map();
+    let total = Infinity;
+    let from = 0;
+
+    for (
+      let page = 0;
+      page < CONFIG.listMaxPages && from < total;
+      page += 1
+    ) {
+      const result = await fetchGamesPage(
+        from,
+        CONFIG.listPageSize,
+        quizIds,
+      );
+
+      total = result.total;
+
+      if (!result.games.length) break;
+
+      result.games.forEach((game) => {
+        if (game?._id) sessions.set(clean(game._id), game);
+      });
+
+      from += result.games.length;
+
+      if (onProgress) onProgress(sessions.size, total);
+
+      if (from < total) await delay(150);
+    }
+
+    return {
+      sessions: [...sessions.values()],
+      total: Number.isFinite(total) ? total : sessions.size,
+    };
+  }
+
+  function sessionQuizKey(game) {
+    const quizId = clean(game?.quizId);
+
+    return quizId
+      ? `id:${quizId}`
+      : `name:${normalizeName(game?.quizName || game?.name)}`;
+  }
+
+  function sessionTime(game) {
+    const time = Date.parse(game?.createdAt || '');
+    return Number.isFinite(time) ? time : 0;
+  }
+
+  function sortSessions(sessions) {
+    return [...sessions].sort(
+      (left, right) => sessionTime(right) - sessionTime(left),
+    );
+  }
+
+  function formatSessionDate(value) {
+    const time = Date.parse(value || '');
+
+    if (!Number.isFinite(time)) return '';
+
+    return new Date(time).toLocaleDateString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+    });
+  }
+
+  function groupSessionsByQuiz(sessions) {
+    const groups = new Map();
+
+    sessions.forEach((game) => {
+      const key = sessionQuizKey(game);
+
+      const group = groups.get(key) || {
+        key,
+        quizId: clean(game.quizId),
+        name: '',
+        sessions: [],
+      };
+
+      group.sessions.push(game);
+      group.name ||= clean(game.quizName) || clean(game.name);
+      groups.set(key, group);
+    });
+
+    return [...groups.values()]
+      .map((group) => {
+        const sorted = sortSessions(group.sessions);
+
+        return {
+          ...group,
+          name: group.name || 'Untitled quiz',
+          sessions: sorted,
+          latest: sorted[0]?.createdAt || '',
+          latestTime: sessionTime(sorted[0]),
+        };
+      })
+      .sort(
+        (left, right) => (
+          right.latestTime - left.latestTime
+          || left.name.localeCompare(right.name)
+        ),
+      );
+  }
+
+  function sessionToReport(game) {
+    return {
+      reportId: clean(game._id),
+      title: clean(game.name) || clean(game.quizName) || 'Untitled report',
+      date: formatSessionDate(game.createdAt),
+      participantsShown: asNumber(game.totalPlayers, 0),
+      gameCode: clean(game.code),
+      checked: true,
+      disabled: false,
+    };
+  }
+
+  function showQuizPicker(forceReload = false) {
+    if (!loadRoster().students.length) {
+      window.alert('Import your roster first.');
+      showRosterManager();
+      return;
+    }
+
+    if (quizPickerCache && !forceReload) {
+      renderQuizPicker(quizPickerCache);
+      return;
+    }
+
+    const { panel } = createDialog(
+      'Select a Whole Quiz',
+      'Loading every report from Wayground…',
+    );
+
+    const body = makeElement('div', 'wgmc-body');
+    const progress = makeElement('div', 'wgmc-progress');
+    const track = makeElement('div', 'wgmc-progress-bar');
+    const fill = makeElement('div', 'wgmc-progress-fill');
+
+    track.append(fill);
+
+    const message = makeElement('p', '', 'Starting…');
+
+    progress.append(track, message);
+    body.append(progress);
+    panel.append(body);
+
+    fetchAllSessions([], (loaded, total) => {
+      message.textContent = `Loaded ${loaded} of ${total} reports…`;
+      fill.style.width = `${total ? (loaded / total) * 100 : 0}%`;
+    })
+      .then(({ sessions, total }) => {
+        quizPickerCache = {
+          loadedAt: new Date().toISOString(),
+          sessions,
+          total,
+          groups: groupSessionsByQuiz(sessions),
+        };
+
+        renderQuizPicker(quizPickerCache);
+      })
+      .catch((error) => {
+        console.error('[WGMC] Could not load the reports list.', error);
+
+        message.textContent =
+          `Could not load your reports: ${clean(error.message)}`;
+        message.className = 'wgmc-error';
+
+        body.append(
+          button('Return', 'wgmc-secondary', showLauncher),
+        );
+      });
+  }
+
+  function renderQuizPicker(cache) {
+    const { panel } = createDialog(
+      'Select a Whole Quiz',
+      `${cache.groups.length} quizzes · ${cache.sessions.length} reports loaded`,
+    );
+
+    const body = makeElement('div', 'wgmc-body');
+    const callout = makeElement('div', 'wgmc-callout');
+
+    callout.textContent =
+      'Pick a quiz to select every session of it: all class hours, makeups, and retakes, from every page of your reports.';
+
+    body.append(callout);
+
+    if (cache.sessions.length < cache.total) {
+      body.append(
+        makeElement(
+          'div',
+          'wgmc-question-warning wgmc-picker-gap',
+          `Only ${cache.sessions.length} of ${cache.total} reports loaded. Use Reload list to try again.`,
+        ),
+      );
+    }
+
+    const searchLabel = makeElement(
+      'label',
+      'wgmc-field',
+      'Search quizzes',
+    );
+
+    const search = document.createElement('input');
+    search.type = 'search';
+    search.placeholder = 'Quiz name';
+    searchLabel.append(search);
+
+    const tableWrap = makeElement(
+      'div',
+      'wgmc-table-wrap wgmc-picker-table',
+    );
+
+    const table = document.createElement('table');
+
+    table.innerHTML =
+      '<thead><tr><th>Quiz</th><th>Sessions</th><th>Latest</th><th></th></tr></thead>';
+
+    const tbody = document.createElement('tbody');
+    table.append(tbody);
+    tableWrap.append(table);
+
+    function renderRows() {
+      const term = normalizeName(search.value);
+
+      const groups = cache.groups.filter(
+        (group) => (
+          !term
+          || normalizeName(
+            [
+              group.name,
+              ...group.sessions.map((game) => game.name),
+            ].join(' '),
+          ).includes(term)
+        ),
+      );
+
+      tbody.replaceChildren();
+
+      if (!groups.length) {
+        const row = document.createElement('tr');
+        const cell = makeElement('td', 'wgmc-muted', 'No quizzes match.');
+
+        cell.colSpan = 4;
+        row.append(cell);
+        tbody.append(row);
+        return;
+      }
+
+      groups.forEach((group) => {
+        const row = document.createElement('tr');
+        const nameCell = document.createElement('td');
+
+        const otherNames = unique(
+          group.sessions.map((game) => clean(game.name)),
+        ).filter((name) => name !== group.name);
+
+        nameCell.append(makeElement('strong', '', group.name));
+
+        if (otherNames.length) {
+          nameCell.append(
+            makeElement(
+              'small',
+              '',
+              `Also named: ${otherNames.slice(0, 4).join('; ')}${
+                otherNames.length > 4 ? '; …' : ''
+              }`,
+            ),
+          );
+        }
+
+        const actionCell = document.createElement('td');
+
+        actionCell.append(
+          button(
+            'Select all sessions',
+            'wgmc-primary',
+            () => selectWholeQuiz(group),
+          ),
+        );
+
+        row.append(
+          nameCell,
+          makeElement(
+            'td',
+            'wgmc-number',
+            String(group.sessions.length),
+          ),
+          makeElement(
+            'td',
+            '',
+            formatSessionDate(group.latest) || '—',
+          ),
+          actionCell,
+        );
+
+        tbody.append(row);
+      });
+    }
+
+    search.addEventListener('input', debounce(renderRows));
+
+    const actions = makeElement('div', 'wgmc-actions');
+
+    actions.append(
+      button(
+        'Reload list',
+        'wgmc-secondary',
+        () => showQuizPicker(true),
+      ),
+      button('Back', 'wgmc-secondary', showLauncher),
+    );
+
+    body.append(searchLabel, tableWrap, actions);
+    panel.append(body);
+
+    renderRows();
+    search.focus();
+  }
+
+  async function selectWholeQuiz(group) {
+    const { panel } = createDialog(
+      'Select a Whole Quiz',
+      `Checking every session of ${group.name}…`,
+    );
+
+    const body = makeElement('div', 'wgmc-body');
+    const message = makeElement(
+      'p',
+      'wgmc-muted',
+      'Asking Wayground for every session of this quiz…',
+    );
+
+    body.append(message);
+    panel.append(body);
+
+    const sessions = new Map(
+      group.sessions.map((game) => [clean(game._id), game]),
+    );
+
+    let note = '';
+
+    if (group.quizId) {
+      try {
+        const filtered = await fetchAllSessions([group.quizId]);
+
+        filtered.sessions
+          .filter((game) => clean(game.quizId) === group.quizId)
+          .forEach((game) => {
+            sessions.set(clean(game._id), game);
+          });
+      } catch (error) {
+        console.warn('[WGMC] Quiz filter check failed.', error);
+        note =
+          'Wayground did not answer the second check, so this list comes from your loaded reports only.';
+      }
+    }
+
+    showQuizSessions(group, sortSessions([...sessions.values()]), note);
+  }
+
+  function showQuizSessions(group, sessions, note = '') {
+    const { panel } = createDialog(
+      group.name,
+      `${sessions.length} session${sessions.length === 1 ? '' : 's'} found`,
+    );
+
+    const body = makeElement('div', 'wgmc-body');
+    const callout = makeElement('div', 'wgmc-callout');
+
+    callout.textContent =
+      'Every session is checked. Uncheck any you want to leave out, then continue to assign periods.';
+
+    body.append(callout);
+
+    if (note) {
+      body.append(
+        makeElement('div', 'wgmc-question-warning wgmc-picker-gap', note),
+      );
+    }
+
+    const tableWrap = makeElement(
+      'div',
+      'wgmc-table-wrap wgmc-picker-table',
+    );
+
+    const table = document.createElement('table');
+    const head = document.createElement('thead');
+    const headRow = document.createElement('tr');
+    const allCell = document.createElement('th');
+    const allBox = document.createElement('input');
+
+    allBox.type = 'checkbox';
+    allBox.checked = true;
+    allBox.className = 'wgmc-report-checkbox';
+    allBox.setAttribute('aria-label', 'Select all sessions');
+    allCell.append(allBox);
+
+    headRow.append(allCell);
+
+    ['Session', 'Status', 'Date', 'Participants', 'Code'].forEach(
+      (label) => headRow.append(makeElement('th', '', label)),
+    );
+
+    head.append(headRow);
+
+    const tbody = document.createElement('tbody');
+    table.append(head, tbody);
+    tableWrap.append(table);
+
+    const count = makeElement('div', 'wgmc-status');
+    const boxes = [];
+
+    function updateCount() {
+      const checked = boxes.filter((box) => box.checked).length;
+
+      count.textContent = `${checked} of ${boxes.length} sessions selected`;
+      allBox.checked = checked === boxes.length;
+      allBox.indeterminate = checked > 0 && checked < boxes.length;
+    }
+
+    sessions.forEach((game) => {
+      const row = document.createElement('tr');
+      const boxCell = document.createElement('td');
+      const box = document.createElement('input');
+
+      box.type = 'checkbox';
+      box.checked = true;
+      box.className = 'wgmc-report-checkbox';
+      box.dataset.reportId = clean(game._id);
+      box.setAttribute('aria-label', `Select ${clean(game.name)}`);
+      box.addEventListener('change', updateCount);
+      boxes.push(box);
+      boxCell.append(box);
+
+      const gameState = clean(game.gameState);
+
+      row.append(
+        boxCell,
+        makeElement('td', 'wgmc-student-name', clean(game.name)),
+        makeElement('td', '', GAME_STATE_LABELS[gameState] || gameState || '—'),
+        makeElement('td', '', formatSessionDate(game.createdAt) || '—'),
+        makeElement(
+          'td',
+          'wgmc-number',
+          String(asNumber(game.totalPlayers, 0)),
+        ),
+        makeElement('td', 'wgmc-number', clean(game.code) || '—'),
+      );
+
+      tbody.append(row);
+    });
+
+    allBox.addEventListener('change', () => {
+      boxes.forEach((box) => {
+        box.checked = allBox.checked;
+      });
+
+      updateCount();
+    });
+
+    const actions = makeElement('div', 'wgmc-actions');
+
+    actions.append(
+      button(
+        'Continue to periods',
+        'wgmc-primary',
+        () => {
+          const chosen = new Set(
+            boxes
+              .filter((box) => box.checked)
+              .map((box) => box.dataset.reportId),
+          );
+
+          const reports = sessions
+            .filter((game) => chosen.has(clean(game._id)))
+            .map(sessionToReport);
+
+          if (!reports.length) {
+            count.textContent = 'Check at least one session.';
+            count.className = 'wgmc-status wgmc-error';
+            return;
+          }
+
+          showPeriodAssignment(reports);
+        },
+      ),
+      button(
+        'Back to quizzes',
+        'wgmc-secondary',
+        () => showQuizPicker(),
+      ),
+    );
+
+    body.append(tableWrap, count, actions);
+    panel.append(body);
+
+    updateCount();
+  }
+
   function showLauncher() {
     const roster = loadRoster();
     const selected = getSelectedReports();
@@ -1794,7 +2396,7 @@
     const callout = makeElement('div', 'wgmc-callout');
 
     callout.textContent =
-      `Select completed reports using the blue checkboxes added to each report, then build the dashboard. Currently selected: ${selected.length}.`;
+      `Select a whole quiz to include every session of it across all pages, or check reports with the blue checkboxes on this page. Currently checked: ${selected.length}.`;
 
     const actions = makeElement(
       'div',
@@ -1802,6 +2404,11 @@
     );
 
     actions.append(
+      button(
+        'Select a whole quiz',
+        'wgmc-primary wgmc-large',
+        () => showQuizPicker(),
+      ),
       button(
         'Build from selected reports',
         'wgmc-primary wgmc-large',
@@ -1913,7 +2520,7 @@
       ) {
         select.value = saved;
       } else {
-        select.value = detected;
+        select.value = detected || CONFIG.mixedPeriod;
       }
 
       const reportCell = document.createElement('td');
@@ -4949,6 +5556,26 @@
 
       .wgmc-error {
         color: #b42318;
+      }
+
+      .wgmc-field input[type="search"] {
+        padding: 9px 10px;
+        border: 1px solid #cbd5e1;
+        border-radius: 8px;
+        font: 13px Arial, sans-serif;
+      }
+
+      .wgmc-picker-table {
+        max-height: 52vh;
+        margin-top: 12px;
+      }
+
+      .wgmc-picker-table td {
+        vertical-align: middle;
+      }
+
+      .wgmc-picker-gap {
+        margin-top: 12px;
       }
 
       .wgmc-success {
