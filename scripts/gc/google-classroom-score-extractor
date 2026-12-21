@@ -1,0 +1,627 @@
+// ==UserScript==
+// @name        ☑️ G. Classroom Score Extractor (Numeric, Comment, Notes) — in hub
+// @namespace    https://classroom.google.com/
+// @version      1.5.1
+// @description  Extracts Last, First | Score | Comment | Note (numeric scores only) from Google Classroom assignment pages into a copy-ready overlay.
+// @match        https://classroom.google.com/*
+// @run-at       document-idle
+// @grant        none
+// ==/UserScript==
+
+(function () {
+  "use strict";
+
+  const UI_ID = "gcx-overlay";
+  const LS_KEY = "gcx_prefs";
+  const PREF_DEFAULTS = { includeHeader: true };
+
+  // Expose helpers for quick page testing if needed
+  window.getStudentTiles = getStudentTiles;
+  window.extractSubmitTimestamp = extractSubmitTimestamp;
+  window.extractDueDate = extractDueDate;
+
+  // ----- Utilities -----
+  function getCSPNonce() {
+    const el = document.querySelector('style[nonce], script[nonce]');
+    return el ? el.getAttribute('nonce') : null;
+  }
+  function loadPrefs() {
+    try {
+      const raw = localStorage.getItem(LS_KEY);
+      if (!raw) return { ...PREF_DEFAULTS };
+      const obj = JSON.parse(raw);
+      return { ...PREF_DEFAULTS, ...obj };
+    } catch {
+      return { ...PREF_DEFAULTS };
+    }
+  }
+  function savePrefs(p) { try { localStorage.setItem(LS_KEY, JSON.stringify(p)); } catch {} }
+  function makeEl(tag, attrs = {}) {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === "style") Object.assign(el.style, v);
+      else if (k === "dataset") Object.assign(el.dataset, v);
+      else if (k in el) el[k] = v;
+      else el.setAttribute(k, v);
+    }
+    return el;
+  }
+  function sanitizeWhitespace(s) { return String(s || "").replace(/\s+/g, " ").trim(); }
+  function textTree(el) { return sanitizeWhitespace(el ? (el.innerText ?? el.textContent) : ""); }
+  function toLastFirst(name) {
+    let s = sanitizeWhitespace(name).replace(/\(student\)/i, "");
+    if (!s) return "";
+    if (s.includes(",")) {
+      const [last, ...rest] = s.split(",");
+      return `${sanitizeWhitespace(last)}, ${sanitizeWhitespace(rest.join(","))}`.replace(/\s+,/g, ",").replace(/,\s+/g, ", ").trim();
+    } else {
+      const parts = s.split(" ");
+      const last = parts.pop() || "";
+      const first = parts.join(" ");
+      return `${sanitizeWhitespace(last)}, ${sanitizeWhitespace(first)}`.replace(/\s+,/g, ",").replace(/,\s+/g, ", ").trim();
+    }
+  }
+  function tryParseDateLike(str) {
+    if (!str) return null;
+    const t = str.replace(/\bat\b/i, "").replace(/(\d+)(st|nd|rd|th)/gi, "$1").trim();
+    const d = new Date(t);
+    return isNaN(d.getTime()) ? null : d;
+  }
+  function formatDateForNote(d) {
+    if (!d) return "";
+    const y = d.getFullYear();
+    let m = d.getMonth() + 1;
+    let day = d.getDate();
+    let hh = d.getHours();
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const ampm = hh >= 12 ? "pm" : "am";
+    hh = hh % 12 || 12;
+    m = String(m).padStart(2, "0");
+    day = String(day).padStart(2, "0");
+    return `${y}-${m}-${day} ${hh}:${mm}${ampm}`;
+  }
+  function hoursLate(due, submitted) {
+    if (!due || !submitted) return null;
+    const ms = submitted.getTime() - due.getTime();
+    if (ms <= 0) return 0;
+    return ms / 3600000;
+  }
+
+  // ----- Numeric policy mapping -----
+  // Late buckets → numeric (user policy)
+  function gradeFromLateness(hrs) {
+    if (hrs === null) return null;
+    if (hrs <= 0) return "100"; // On time / early
+    if (hrs <= 12) return "95"; // A
+    if (hrs <= 24) return "85"; // B
+    if (hrs <= 48) return "75"; // C
+    return "50"; // >48h late → F numeric
+  }
+  // Letter → numeric (collapse +/- to base letter)
+  function mapLetterToNumeric(letter) {
+    if (!letter) return "";
+    const L = String(letter).toUpperCase().replace(/\s/g, "");
+    if (L.startsWith("A+")) return "100";
+    if (L.startsWith("A")) return "95";
+    if (L.startsWith("B")) return "85";
+    if (L.startsWith("C")) return "75";
+    // Treat any D or F as 50 per policy
+    if (L.startsWith("D") || L.startsWith("F")) return "50";
+    return ""; // Unknown letter → blank (handled by fallbacks)
+  }
+
+  // ----- Page counters (for sanity checks only) -----
+  function getPageCounters() {
+    const pairs = [];
+    const nums = Array.from(document.querySelectorAll(".YrFhrf"));
+    for (const numNode of nums) {
+      const labelNode =
+        numNode.parentElement?.querySelector(".dDKhVc") ||
+        (numNode.nextElementSibling && numNode.nextElementSibling.matches(".dDKhVc") ? numNode.nextElementSibling : null);
+      if (!labelNode) continue;
+      const n = Number((numNode.textContent || "").replace(/[^\d]/g, ""));
+      const label = (labelNode.textContent || "").trim().toLowerCase();
+      if (!Number.isNaN(n) && (label === "turned in" || label === "assigned")) {
+        pairs.push({ label, n });
+      }
+    }
+    const res = { turnedIn: 0, assigned: 0 };
+    for (const p of pairs) {
+      if (p.label === "turned in") res.turnedIn = Math.max(res.turnedIn, p.n);
+      if (p.label === "assigned") res.assigned = Math.max(res.assigned, p.n);
+    }
+    return res;
+  }
+
+  // ----- Due date extraction -----
+  function extractDueDate() {
+    const dueEl = document.querySelector(".asQXV.BjHIWe");
+    let candidateText = dueEl ? textTree(dueEl) : "";
+
+    if (!candidateText || !/\bdue\b/i.test(candidateText)) {
+      const candidates = Array.from(document.querySelectorAll('*:not(script):not(style)'));
+      for (const c of candidates) {
+        const t = textTree(c);
+        if (!t || t.length > 200) continue;
+        if (/\bdue\b/i.test(t)) {
+          candidateText = t;
+          break;
+        }
+      }
+    }
+    if (!candidateText) return null;
+
+    const m = candidateText.match(/\bdue\b[:\s]*(.+)/i);
+    const slice = m ? m[1] : candidateText;
+    let s = slice.replace(/\bat end of day\b/i, "").trim();
+    s = s.replace(/\u202F/g, " ");
+
+    const hasYear = /\b\d{4}\b/.test(s);
+    const hasMonthDay = /[A-Za-z]{3,9}\.?\s+\d{1,2}/i.test(s);
+    const hasTime = /(\d{1,2}:\d{2}\s*[AP]M)/i.test(s);
+
+    if (!hasYear && (hasMonthDay || hasTime)) {
+      const y = new Date().getFullYear();
+      if (!hasMonthDay && hasTime) {
+        const today = new Date();
+        const month = today.toLocaleString('en-us', { month: 'short' });
+        const day = today.getDate();
+        s = `${month} ${day}, ${y} ${s}`;
+      } else if (hasMonthDay) {
+        s = s.replace(
+          /([A-Za-z]{3,9}\.?\s+\d{1,2}),?\s*(\d{1,2}:\d{2}\s*[AP]M)/i,
+          (_m, d, t) => `${d}, ${y} ${t}`
+        );
+      }
+    }
+    const d = tryParseDateLike(s);
+    return d && !isNaN(d.getTime()) ? d : null;
+  }
+
+  // ----- Submission timestamp extraction -----
+  function extractSubmitTimestamp(tile) {
+    function normalize(s) {
+      return String(s || "")
+        .replace(/\u202F/g, " ")
+        .replace(/\u00A0/g, " ")
+        .replace(/[\u2013\u2014]/g, "-")
+        .replace(/\s+/g, " ")
+        .trim();
+    }
+    function tryAbs(txt) {
+      if (!txt) return null;
+      const clean = normalize(txt);
+
+      const m = clean.match(/last edited on\s+(.+)$/i);
+      const candidate = m ? m[1] : clean;
+
+      const hasYear = /\b\d{4}\b/.test(candidate);
+      let s = candidate;
+
+      if (!hasYear && /[A-Za-z]{3,9}\.?\s+\d{1,2},?\s*\d{1,2}:\d{2}\s*[AP]M/i.test(s)) {
+        const y = new Date().getFullYear();
+        s = s.replace(
+          /([A-Za-z]{3,9}\.?\s+\d{1,2}),?\s*(\d{1,2}:\d{2}\s*[AP]M)/i,
+          (_m, d, t) => `${d}, ${y} ${t}`
+        );
+      }
+      const d = tryParseDateLike(s);
+      return d && !isNaN(d.getTime()) ? d : null;
+    }
+    function tryRel(txt) {
+      if (!txt) return null;
+      const clean = normalize(txt);
+      const m = clean.match(/\b(?:edited|last edited|submitted|turned in)\s+(\d+)\s*(hours?|hrs?|minutes?|mins?)\s+ago\b/i);
+      if (m) {
+        const n = Number(m[1]);
+        const unit = m[2].toLowerCase();
+        const now = new Date();
+        const d = new Date(now);
+        if (unit.startsWith("hour") || unit.startsWith("hr")) d.setHours(now.getHours() - n);
+        else d.setMinutes(now.getMinutes() - n);
+        return d;
+      }
+      return null;
+    }
+
+    const label = tile.querySelector(".IwXUZe[aria-describedby]");
+    if (label) {
+      const tipId = label.getAttribute("aria-describedby");
+      const tip = document.getElementById(tipId);
+      const tipText = tip ? tip.textContent : "";
+      const abs = tryAbs(tipText);
+      if (abs) return abs;
+      const rel = tryRel(tipText) || tryRel(label.textContent);
+      if (rel) return rel;
+    }
+
+    const statusLink = tile.querySelector('a.Evt7cb[id$="-done"]');
+    if (statusLink) {
+      const a2 = statusLink.getAttribute("aria-label") || "";
+      const t2 = statusLink.getAttribute("title") || "";
+      const d = tryAbs(a2) || tryAbs(t2) || tryRel(a2) || tryRel(t2);
+      if (d) return d;
+    }
+
+    const raw = tile ? tile.textContent : "";
+    return tryAbs(raw) || tryRel(raw) || null;
+  }
+
+  // ----- Score parsing (→ numeric only) -----
+  function parseScore(raw) {
+    if (!raw) return { found: false, isNumeric: false, isLetter: false, value: "" };
+
+    let s = raw
+      .replace(/\b(edited|last edited|updated)\s+\d+\s*(hours?|hrs?|minutes?|mins?)\s+ago\b/ig, "")
+      .replace(/show only the \d+ students? with no edits/ig, "")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    // Fraction, e.g., 17/20 → 85
+    const frac = s.match(/(\d+)\s*\/\s*(\d+)/);
+    if (frac) {
+      const num = Number(frac[1]);
+      const den = Number(frac[2]) || 0;
+      if (den > 0) {
+        let pct = Math.round((num / den) * 100);
+        pct = Math.max(0, Math.min(100, pct));
+        return { found: true, isNumeric: true, isLetter: false, value: String(pct) };
+      }
+    }
+
+    // Percent, e.g., 92%
+    const percent = s.match(/(\d{1,3})\s*%/);
+    if (percent) {
+      const pct = Math.max(0, Math.min(100, Number(percent[1])));
+      return { found: true, isNumeric: true, isLetter: false, value: String(pct) };
+    }
+
+    // Letter grades (map to numeric)
+    const letter = s.match(/\b(A\+|A\-|A|B\+|B\-|B|C\+|C\-|C|D\+|D\-|D|F)\b/i);
+    if (letter) {
+      const mapped = mapLetterToNumeric(letter[1]);
+      if (mapped) return { found: true, isNumeric: true, isLetter: true, value: mapped };
+    }
+
+    // Solo number, e.g., 87
+    const solo = s.match(/^\s*(\d{1,3})\s*$/);
+    if (solo) {
+      const n = Math.max(0, Math.min(100, Number(solo[1])));
+      return { found: true, isNumeric: true, isLetter: false, value: String(n) };
+    }
+
+    return { found: false, isNumeric: false, isLetter: false, value: "" };
+  }
+
+  // ----- DOM scanning helpers -----
+  function getStudentTiles() {
+    return Array.from(document.querySelectorAll(".WkZsyc .cGIJce")).filter(el => {
+      const r = el.getBoundingClientRect();
+      return r.width || r.height;
+    });
+  }
+  function extractNameFromTile(tile) {
+    const nameEl = tile.querySelector(".J33wTc") || tile.querySelector('a[aria-label]');
+    const t = textTree(nameEl || tile);
+    const lines = t.split("\n").map(x => x.trim()).filter(Boolean);
+    const candidate = lines.find(x => /\(student\)/i.test(x)) || lines[0] || t;
+    return toLastFirst(candidate);
+  }
+  function extractStatusFromTile(tile) {
+    const raw = textTree(tile).toLowerCase();
+    const hasTurnedIn = !!tile.querySelector(".IMvYId .oPfDcb");
+    const hasTurnedInLate = !!tile.querySelector(".IMvYId .vzcr8");
+    const hasDoneLateChip = !!tile.querySelector(".dDKhVc.YVvGBb");
+    const isLate = hasTurnedInLate || hasDoneLateChip;
+    const isTurnedIn = hasTurnedIn || hasTurnedInLate || hasDoneLateChip;
+    const isMissing = /\bmissing\b/.test(raw) && !isTurnedIn;
+    return { isTurnedIn, isLate, isMissing, raw };
+  }
+
+  // ----- UI -----
+  function buildOverlay() {
+    if (document.getElementById(UI_ID)) return;
+
+    const prefs = loadPrefs();
+
+    // Stylesheet (append to <head> only)
+    const style = makeEl("style");
+    const nonce = getCSPNonce();
+    if (nonce) style.setAttribute("nonce", nonce);
+    style.textContent = `
+#${UI_ID} .gcx-hd { display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; border-bottom: 1px solid #1f2937; }
+#${UI_ID} .gcx-ttl { font-weight: 600; }
+
+#${UI_ID} .gcx-body {
+  padding: 10px 12px;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+  max-height: 60vh;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 20px;
+  word-wrap: break-word;
+  box-sizing: border-box;
+}
+#${UI_ID} .gcx-row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+#${UI_ID} .gcx-kv { display: flex; gap: 6px; align-items: center; font-size: 12px; color: #a3a3a3; }
+#${UI_ID} .gcx-btn {
+  background: #1f2937;
+  border: 1px solid #374151;
+  border-radius: 8px;
+  color: #e5e7eb;
+  padding: 6px 10px;
+  cursor: pointer;
+  font-size: 12px;
+}
+#${UI_ID} .gcx-btn:hover { background: #273245; }
+
+#${UI_ID} #gcx-output {
+  width: 100%;
+  height: 42vh;
+  background: #0f172a;
+  color: #e5e7eb;
+  border: 1px solid #1f2937;
+  border-radius: 8px;
+  padding: 10px;
+  resize: vertical;
+  font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  box-sizing: border-box;
+}
+#${UI_ID} .gcx-ft { display: flex; gap: 8px; align-items: center; justify-content: flex-end; padding: 10px; border-top: 1px solid #1f2937; }
+#${UI_ID} .gcx-meta { display: flex; gap: 12px; align-items: center; justify-content: space-between; font-size: 12px; color: #a3a3a3; }
+
+#gcx-toast {
+  position: absolute;
+  right: 16px;
+  top: 12px;
+  background: #065f46;
+  color: #ecfdf5;
+  border: 1px solid #064e3b;
+  border-radius: 8px;
+  padding: 4px 8px;
+  font-size: 12px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .25s;
+}
+#gcx-toast.show { opacity: 1; }
+    `;
+    document.head.appendChild(style);
+
+    const wrap = makeEl("div", {
+      id: UI_ID,
+      style: {
+        position: "fixed",
+        top: "64px",
+        left: "24px",
+        zIndex: 2147483646,
+        background: "#0b1220",
+        color: "#e5e7eb",
+        border: "1px solid #1f2937",
+        borderRadius: "12px",
+        width: "420px",
+        maxWidth: "100%",
+        maxHeight: "78vh",
+        display: "flex",
+        flexDirection: "column",
+        boxShadow: "0 10px 30px rgba(0,0,0,.35)",
+        font: "14px/1.35 system-ui,-apple-system,Segoe UI,Roboto,Inter,Arial",
+        overflowX: "hidden",
+        overflowY: "auto"
+      }
+    });
+
+    // Header
+    const head = makeEl("div", { className: "gcx-hd" });
+    const ttl = makeEl("div", { className: "gcx-ttl", textContent: "G.Classroom Score Extractor (Numeric)" });
+    const headBtns = makeEl("div", { className: "gcx-row" });
+    const btnScanTop = makeEl("button", { className: "gcx-btn", textContent: "Extract" });
+    const btnCopyTop = makeEl("button", { className: "gcx-btn", textContent: "Copy" });
+    const btnCloseTop = makeEl("button", { className: "gcx-btn", textContent: "Close" });
+    headBtns.append(btnScanTop, btnCopyTop, btnCloseTop);
+    head.append(ttl, headBtns);
+
+    // Body
+    const body = makeEl("div", { className: "gcx-body" });
+    const opts = makeEl("div", { className: "gcx-row" });
+    const cbHeader = makeEl("input", { type: "checkbox", id: "gcx-hdr" });
+    cbHeader.checked = !!prefs.includeHeader;
+    const lblHeader = makeEl("label", { className: "gcx-kv", htmlFor: "gcx-hdr" });
+    lblHeader.append(cbHeader, document.createTextNode(" Include header"));
+    opts.append(lblHeader);
+
+    const out = makeEl("textarea", { id: "gcx-output", spellcheck: false, style: { width: "100%" } });
+
+    const summaryBar = makeEl("div", { className: "gcx-meta" });
+    const summaryLeft = makeEl("div", { textContent: "Summary: —" });
+    const summaryRight = makeEl("div", { textContent: "Rows: —" });
+    summaryBar.append(summaryLeft, summaryRight);
+
+    const notif = makeEl("div", { id: "gcx-toast", textContent: "Copied" });
+
+    // Footer
+    const foot = makeEl("div", { className: "gcx-ft" });
+    const btnScanBottom = makeEl("button", { className: "gcx-btn", textContent: "Extract" });
+    const btnCopyBottom = makeEl("button", { className: "gcx-btn", textContent: "Copy" });
+    const btnCloseBottom = makeEl("button", { className: "gcx-btn", textContent: "Close" });
+    foot.append(btnScanBottom, btnCopyBottom, btnCloseBottom);
+
+    body.append(opts, out, summaryBar);
+    wrap.append(head, body, foot, notif);
+    document.documentElement.appendChild(wrap);
+
+    // Prefs toggle
+    cbHeader.addEventListener("change", () => {
+      const p = loadPrefs(); p.includeHeader = !!cbHeader.checked; savePrefs(p);
+    });
+
+    // Close handlers
+    function doClose() { wrap.remove(); }
+    btnCloseTop.addEventListener("click", doClose);
+    btnCloseBottom.addEventListener("click", doClose);
+
+    // Extract
+    async function doScan() {
+      const { text, counts, recon } = await runScanToText();
+      out.value = text;
+      let summary = `Submitted ${counts.submitted} | Late ${counts.late} | Missing ${counts.missing}`;
+      if (recon.warn) summary = `⚠️ ${summary} (Page: Turned in ${recon.page.turnedIn}, Assigned ${recon.page.assigned})`;
+      summaryLeft.textContent = `Summary: ${summary}`;
+      summaryRight.textContent = `Rows: ${counts.rows}`;
+      console.log(`[GCX] Rows=${counts.rows}; Submitted=${counts.submitted}; Late=${counts.late}; Missing=${counts.missing}`);
+      if (recon.warn) {
+        console.warn(`[GCX] Page counters mismatch → Page(Turned in=${recon.page.turnedIn}, Assigned=${recon.page.assigned}) vs Classified(Submitted=${counts.submitted}, Rows=${counts.rows})`);
+        if (recon.examples.length) console.warn("[GCX] Examples:", recon.examples);
+      }
+    }
+    btnScanTop.addEventListener("click", doScan);
+    btnScanBottom.addEventListener("click", doScan);
+
+    // Copy
+    async function doCopy() {
+      try {
+        out.select();
+        out.setSelectionRange(0, out.value.length);
+        await navigator.clipboard.writeText(out.value);
+        notif.classList.add("show");
+        setTimeout(() => notif.classList.remove("show"), 850);
+      } catch {}
+    }
+    btnCopyTop.addEventListener("click", doCopy);
+    btnCopyBottom.addEventListener("click", doCopy);
+  }
+
+  // ----- Scan runner -----
+  async function runScanToText() {
+    const prefs = loadPrefs();
+    const due = extractDueDate();
+    const tiles = getStudentTiles();
+    const seen = new Set();
+    const result = [];
+    const counts = { rows: 0, submitted: 0, late: 0, missing: 0 };
+
+    function pushRow(name, score, comment, note, flags = {}) {
+      result.push([name, score, comment, note]);
+      if (flags.missing) counts.missing++;
+      else if (flags.late) { counts.late++; counts.submitted++; }
+      else if (flags.submitted) counts.submitted++;
+    }
+
+    for (const tile of tiles) {
+      const name = extractNameFromTile(tile);
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      const status = extractStatusFromTile(tile);
+      const scoreStrip = tile.querySelector(".PDpaTd.WLsCn.i5aS4e");
+      const scoreText = textTree(scoreStrip || null);
+      const scoreInfo = parseScore(scoreText);
+
+      const submittedAt = extractSubmitTimestamp(tile);
+      const lateHrs = hoursLate(due, submittedAt);
+      const isLateByTime = lateHrs !== null && lateHrs > 0;
+      const isLate = status.isLate || isLateByTime;
+
+      let score = "";
+      let comment = "";
+      let note = "";
+
+      // Missing
+      if (status.isMissing) {
+        score = "40"; // Missing → 40
+        comment = "Missing";
+        note = "";
+        pushRow(name, score, comment, note, { missing: true });
+        continue;
+      }
+
+      // Turned in
+      if (status.isTurnedIn) {
+        if (scoreInfo.found && scoreInfo.isNumeric) {
+          // If a letter was detected, parseScore() already mapped it to numeric
+          score = String(scoreInfo.value);
+        } else {
+          // No explicit numeric found → fall back to lateness / on-time
+          if (isLate) {
+            const g = gradeFromLateness(lateHrs !== null ? lateHrs : 49); // default past 48h if unknown
+            score = g || "50";
+          } else {
+            score = "100"; // on-time, no score → 100
+          }
+        }
+
+        // Late notes/comments
+        if (isLate) {
+          comment = "Late";
+          const bucket = (function () {
+            if (lateHrs === null) return "Late";
+            if (lateHrs <= 12) return "Late ≤12h";
+            if (lateHrs <= 24) return "Late >12–24h";
+            if (lateHrs <= 48) return "Late >24–48h";
+            return "Late >48h";
+          })();
+          const dueS = formatDateForNote(due);
+          const subS = formatDateForNote(submittedAt);
+
+          if (subS) {
+            let parts = [`Submitted: ${subS}`];
+            if (dueS) parts.unshift(`Due: ${dueS}`);
+            note = `${bucket} (${parts.join("; ")})`;
+          } else {
+            note = bucket;
+          }
+          pushRow(name, score, comment, note, { late: true });
+        } else {
+          pushRow(name, score, "", "", { submitted: true });
+        }
+        continue;
+      }
+
+      // Default (not missing marker, not turned in → treat as missing)
+      score = "40";
+      comment = "Missing";
+      note = "";
+      pushRow(name, score, comment, note, { missing: true });
+    }
+
+    // Recon sanity check against page counters
+    const page = getPageCounters();
+    counts.rows = result.length;
+    const recon = { page, warn: false, examples: [] };
+
+    // Compare "turned in" to submitted; "assigned" to rows
+    const mismatchTurnedIn = page.turnedIn && (page.turnedIn !== counts.submitted);
+    const mismatchAssigned = page.assigned && (page.assigned !== counts.rows);
+    if (mismatchTurnedIn || mismatchAssigned) {
+      recon.warn = true;
+      recon.examples = result.slice(0, 3).map(r => r[0]);
+    }
+
+    const lines = [];
+    if (prefs.includeHeader) lines.push(["Last, First", "Score", "Comment", "Note"].join("\t"));
+    for (const row of result) lines.push(row.join("\t"));
+
+    return { text: lines.join("\n"), counts, recon };
+  }
+
+  /* ---------- GCX ACTION HUB INTEGRATION ---------- */
+  window.dispatchEvent(new CustomEvent('gcx-register', {
+    detail: {
+      id: 'extract-scores-numeric',
+      label: '📊 Extract (Numeric)',
+      color: '#16a34a'
+    }
+  }));
+
+  window.addEventListener('gcx-run', (e) => {
+    if (e.detail && e.detail.id === 'extract-scores-numeric') {
+      buildOverlay();
+    }
+  });
+})();
