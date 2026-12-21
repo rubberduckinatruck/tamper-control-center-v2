@@ -1,0 +1,576 @@
+// ==UserScript==
+// @name         Albert.io - Export all student drill-downs
+// @namespace    albert-export
+// @version      2.3
+// @description  Adds "Export all students", "Export student answers" (Reports) and "Export questions only" (Reports and folders) buttons to Albert. Downloads an Excel file with a Results tab (1 / 0 / partial per student per question) and a Questions tab (question and answer key).
+// @match        https://www.albert.io/*
+// @match        https://www.albert.io/reports/*
+// @require      https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js
+// @grant        none
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const API = 'https://api.albert.io/graphql/query';
+  const PAUSE_MS = 300;   // gap between requests, to be gentle on Albert
+  const PAGE = 100;
+  const PARALLEL = 5;     // students processed at the same time
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const log = (...a) => console.log('%c[Albert export]', 'color:#0a7;font-weight:bold', ...a);
+
+  // ---------- GraphQL (trimmed copies of what Albert's Reports page sends) ----------
+  const Q_UPSERT = `mutation UpsertReport($dimensions: [String!]!, $filters: [AnalyticsReportFiltersInput!]!, $metrics: [String!]!, $metricInputs: [MetricInputInput!], $persist: Boolean = false) {
+  upsertReport(input: {dimensions: $dimensions, filters: $filters, metrics: $metrics, metricInputs: $metricInputs, persist: $persist}) {
+    result { id status }
+    errors { message }
+  }
+}`;
+  const Q_META = `query reportMetaData($id: ID!) {
+  report(id: $id) { id status dimensions filters { field operator type values } metricInputs { ... on MetricInputGradingMode { value } } }
+}`;
+  const Q_REGEN = `mutation regenerateReport($id: ID!) { regenerateReport(id: $id) { result { id status } } }`;
+  const Q_ROWS = `query rowReportResults($id: ID!, $pagination: ReportResultPaginationInput!, $sorts: String, $includeStudent: Boolean = false, $includeQuestion: Boolean = false, $includeStudentsStudentAssignments: Boolean = false) {
+  reportResults(reportId: $id, pagination: $pagination, sorts: $sorts, excludeUnlicensedClassrooms: false) {
+    id primaryDimensionId primaryDimensionType secondaryDimensionId secondaryDimensionType metrics
+    student @include(if: $includeStudent) { id firstName lastName }
+    question @include(if: $includeQuestion) { id title }
+    studentsStudentAssignments @include(if: $includeStudentsStudentAssignments) { classroomAssignments { classroom { id name } } }
+  }
+}`;
+  const QMETRICS = ['avg_time_spent_per_student', 'answered_at', 'count_attempts', 'count_ungraded_attempts',
+    'count_correct_attempts', 'count_incorrect_attempts', 'count_unattempted', 'total_possible_attempts',
+    'percent_complete', 'has_guesses'];
+  const SMETRICS = ['avg_time_spent_per_student', 'count_attempts', 'count_ungraded_attempts', 'count_correct_attempts',
+    'count_incorrect_attempts', 'count_unattempted', 'total_possible_attempts', 'percent_complete', 'grade', 'has_guesses'];
+
+  function headers() {
+    const h = { 'content-type': 'application/vnd.api+json', accept: '*/*' };
+    const v = [...document.scripts].map(s => s.src).join(' ').match(/\/release\/(v[\w.-]+)\//);
+    if (v) h['albert-app-version'] = v[1];
+    return h;
+  }
+
+  async function gql(operationName, query, variables) {
+    await sleep(PAUSE_MS);
+    const res = await fetch(`${API}?operation=${operationName}`, {
+      method: 'POST', credentials: 'include', headers: headers(),
+      body: JSON.stringify({ operationName, variables, query }),
+    });
+    if (!res.ok) throw new Error(`${operationName}: HTTP ${res.status}${res.status === 401 ? ' (are you logged in?)' : ''}`);
+    const j = await res.json();
+    if (j.errors && j.errors.length) throw new Error(`${operationName}: ${j.errors.map(e => e.message).join('; ')}`);
+    return j.data;
+  }
+
+  async function makeReport(dimensions, filters, metrics, metricInputs) {
+    const d = await gql('UpsertReport', Q_UPSERT, { persist: false, dimensions, filters, metrics, metricInputs });
+    const u = d.upsertReport;
+    if (u.errors && u.errors.length) throw new Error('UpsertReport: ' + u.errors.map(e => e.message).join('; '));
+    let { id, status } = u.result, regenerated = false;
+    for (let i = 0; i < 120; i++) {
+      if (status === 'complete') return id;
+      if (status === 'stale' && !regenerated) { await gql('regenerateReport', Q_REGEN, { id }); regenerated = true; }
+      if (status === 'failed' || status === 'error') throw new Error('Albert could not build the report');
+      await sleep(1000);
+      status = (await gql('reportMetaData', Q_META, { id })).report.status;
+    }
+    throw new Error('Report still not ready after 2 minutes');
+  }
+
+  async function fetchRows(id, flags) {
+    const all = [], seen = new Set();
+    for (let offset = 0, guard = 0; guard < 200; offset += PAGE, guard++) {
+      const d = await gql('rowReportResults', Q_ROWS, { id, sorts: '', pagination: { primaryLimit: PAGE, primaryOffset: offset }, ...flags });
+      const page = d.reportResults || [];
+      const fresh = page.filter(r => !seen.has(r.id));
+      fresh.forEach(r => { seen.add(r.id); all.push(r); });
+      if (page.length === 0 || fresh.length === 0) break;
+    }
+    return all;
+  }
+
+  // Points for one student on one question: 1 correct, 0 incorrect, decimal for partial credit.
+  // Blank = unanswered or skipped. PENDING = waiting for the teacher to grade.
+  function score(mt) {
+    if (!mt || !mt.has_guesses) return '';
+    if ((mt.count_skipped_attempts ?? 0) > 0 && (mt.count_attempts ?? 0) === 0) return '';
+    if ((mt.count_ungraded_attempts ?? 0) > 0) return 'PENDING';
+    return Math.round((mt.count_correct_attempts ?? 0) * 100) / 100;
+  }
+
+  // ---------- Excel output ----------
+  const cut = v => (typeof v === 'string' && v.length > 32000 ? v.slice(0, 32000) + ' ...' : v);   // Excel cell limit
+
+  function questionsSheet(ordered, map) {
+    const rows = [['Q#', 'Question title', 'Question type', 'Difficulty', 'Points', 'Question', 'Answer choices',
+      'Correct answer', 'Explanation (Albert solution)', 'Passages / images / tables']];
+    ordered.forEach((id, i) => {
+      const q = map.get(id) || {};
+      rows.push([i + 1, q.title || '', q.type || '', q.difficulty || '', 1, q.prompt || '', q.choices || '',
+        q.correct || '', q.explanation || '', q.sources || ''].map(cut));
+    });
+    const ws = XLSX.utils.aoa_to_sheet(rows);
+    ws['!cols'] = [6, 30, 16, 10, 7, 60, 45, 45, 60, 60].map(w => ({ wch: w }));
+    return ws;
+  }
+
+  function saveWorkbook(name, sheets) {
+    if (typeof XLSX === 'undefined') throw new Error('The spreadsheet library did not load. Check the @require line in Tampermonkey.');
+    const wb = XLSX.utils.book_new();
+    for (const [title, ws] of sheets) XLSX.utils.book_append_sheet(wb, ws, title);
+    XLSX.writeFile(wb, `${name.replace(/[^\w -]+/g, '').trim().replace(/\s+/g, '_').slice(0, 60) || 'albert'}.xlsx`);
+  }
+
+  // Turn Albert's question markup into plain readable text.
+  function plain(s) {
+    if (s == null) return '';
+    return String(s)
+      .replace(/\[s:[0-9a-f-]{36}:(?:([^\]:]*):)?([\w-]+)\]/gi, (m, name, type) => `[${type === 'passage' ? 'Passage' : type === 'image' ? 'Image' : 'Table'}${name ? ': ' + name.trim() : ''}]`)
+      .replace(/\[\/?question-stem\]/gi, '')
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, '[image]')          // markdown images
+      .replace(/<img[^>]*>/gi, '[image]')
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')              // markdown links -> text
+      .replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div|li)>/gi, '\n')
+      .replace(/<[^>]+>/g, '')                               // other HTML tags
+      .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+      .replace(/\{\{|\}\}/g, '')
+      .replace(/(\*\*|__)(.*?)\1/g, '$2')                    // bold
+      .replace(/~([^~\n]+)~/g, '$1')                         // Albert's ~heading~ markers
+      .replace(/^#{1,6}\s*/gm, '').replace(/^>\s?/gm, '').replace(/^-{3,}\s*$/gm, '')
+      .replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n').trim();
+  }
+
+  const letter = k => String.fromCharCode(65 + k);
+
+  // Build readable "choices" and "correct answer" text for each question type.
+  function describe(a, meta) {
+    const valid = (meta && meta.question_rubric && meta.question_rubric.validResponse) || null;
+    const t = a.question_type || '';
+    let choices = '', correct = '';
+    if (Array.isArray(a.rows) && a.rows.length) {                       // two-way (sort into two columns)
+      const L = plain(a.header_left) || 'Left', R = plain(a.header_right) || 'Right';
+      choices = `Columns: ${L} | ${R}\n` + a.rows.map((r, k) => `${k + 1}. ${plain(r.statement)}`).join('\n');
+      if (valid) correct = a.rows.map((r, k) => {
+        const c = r.columns || {};
+        const pick = valid[c.left?.id] ? L : valid[c.right?.id] ? R : '?';
+        return `${k + 1}. ${plain(r.statement)} -> ${pick}`;
+      }).join('\n');
+    } else if (Array.isArray(a.dropdowns) && a.dropdowns.length) {     // fill in the blank (dropdowns)
+      const dds = [...a.dropdowns].sort((x, y) => (x.position ?? 0) - (y.position ?? 0));
+      choices = dds.map((d, k) => `Blank ${k + 1}: ${(d.choices || []).map(c => plain(c.value)).join(' / ')}`).join('\n');
+      if (valid) {
+        const answers = dds.map(d => plain((d.choices || []).find(c => c.id === valid[d.id])?.value || '?'));
+        let i = 0;
+        correct = a.dropdown_text
+          ? plain(String(a.dropdown_text).replace(/\{\{dropdown\}\}/g, () => `[${answers[i++] ?? '?'}]`))
+          : answers.map((v, k) => `Blank ${k + 1}: ${v}`).join('\n');
+      }
+    } else if (Array.isArray(a.options) && a.options.length) {         // multiple choice, sentence selection
+      const isSnippet = t === 'snippet-selection';
+      choices = a.options.map((o, k) => `${o.label || letter(k)}) ${plain(o.value)}`).join('\n');
+      if (valid) correct = a.options.map((o, k) => valid[o.id] ? (isSnippet ? plain(o.value) : `${o.label || letter(k)}) ${plain(o.value)}`) : null)
+        .filter(Boolean).join('\n');
+    }
+    if (!correct && valid && Object.keys(valid).length) correct = JSON.stringify(valid);   // unknown type: raw key
+    if (!correct && /free|essay|short/.test(t)) correct = '(free response - teacher graded)';
+    return { choices, correct };
+  }
+
+  // Passages, tables and images linked from a question ("supplements").
+  const supplementCache = new Map();
+  async function fetchSupplement(id) {
+    if (supplementCache.has(id)) return supplementCache.get(id);
+    let txt = '';
+    try {
+      await sleep(PAUSE_MS);
+      const res = await fetch(`https://api.albert.io/supplements_v1/${id}`, { credentials: 'include', headers: headers() });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const a = (await res.json()).data?.attributes || {};
+      const c = a.content || {};
+      const name = plain(a.name);
+      if (a.type === 'image') {
+        const parts = [plain(c.caption), plain(c.alttext)].filter(Boolean);
+        txt = `[Image: ${name}]` + (parts.length ? ' ' + parts.join(' - ') : '') +
+          (c.image ? `\nhttps://supplements.albert.io/${c.image}` : '');
+      } else {
+        const body = c.text ?? c.passage ?? c.body ?? c.content ??
+          Object.values(c).filter(v => typeof v === 'string' && v.length > 40).join('\n');
+        txt = `[${a.type === 'passage' ? 'Passage' : a.type === 'sortable-table' ? 'Table' : (a.type || 'Source')}: ${name}]\n${plain(body)}`;
+      }
+    } catch (e) {
+      console.warn('[Albert export] could not load passage', id, e.message);
+    }
+    supplementCache.set(id, txt);
+    return txt;
+  }
+
+  // One question object from Albert -> the fields we export.
+  function buildQuestion(d) {
+    const a = d.attributes || {};
+    const { choices, correct } = describe(a, d.meta);
+    const extra = [a.snippet_prompt, a.dropdown_text, a.highlight_prompt].filter(Boolean).join('\n');
+    const supIds = [...new Set([...(String(a.prompt || '') + extra).matchAll(/\[s:([0-9a-f-]{36})/gi)].map(m => m[1]))];
+    return {
+      title: plain(a.title), prompt: plain(a.prompt), choices, correct, type: a.question_type || '',
+      difficulty: ({ 1: 'Easy', 2: 'Moderate', 3: 'Difficult' })[a.difficulty] || '',
+      explanation: plain(d.meta?.solution_text), supIds,
+    };
+  }
+
+  async function fillSources(map) {
+    for (const q of map.values()) {
+      const parts = [];
+      for (const id of q.supIds) { const s = await fetchSupplement(id); if (s) parts.push(s); }
+      q.sources = parts.join('\n\n');
+    }
+  }
+
+  // Same request the "View" button makes, plus the teacher details (answer key + explanation).
+  async function fetchQuestionText(ids, teacherId) {
+    const out = new Map();
+    const metaQs = teacherId
+      ? `&with_meta=question_v3&meta[context][user][role]=teacher&meta[context][user][id]=${encodeURIComponent(teacherId)}`
+      : '&with_meta=question_v3';
+    for (let i = 0; i < ids.length; i += 25) {
+      const batch = ids.slice(i, i + 25);
+      const qs = batch.map((id, k) => `filter[any_of][${k}][id]=${encodeURIComponent(id)}`).join('&');
+      await sleep(PAUSE_MS);
+      try {
+        const res = await fetch(`https://api.albert.io/questions_v3?${qs}${metaQs}&page[page]=1&page[page_size]=25`,
+          { credentials: 'include', headers: headers() });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const j = await res.json();
+        for (const d of j.data || []) out.set(d.id, buildQuestion(d));
+      } catch (e) {
+        console.warn('[Albert export] could not load question text:', e.message);
+      }
+    }
+    await fillSources(out);
+    return out;
+  }
+
+  // ---------- Questions only (no student data) ----------
+  async function getJson(url) {
+    await sleep(PAUSE_MS);
+    const res = await fetch(url, { credentials: 'include', headers: headers() });
+    if (!res.ok) throw new Error(`HTTP ${res.status}${res.status === 401 ? ' (are you logged in?)' : ''}`);
+    return res.json();
+  }
+
+  async function myUserId() {
+    const j = await getJson(`https://api.albert.io/auth/session?_=${Date.now()}`);
+    return j.user?.id || j.resource?.id;
+  }
+
+  // A folder page: the same request Albert's folder page makes, in assignment order.
+  async function folderQuestions(folderId, userId) {
+    const ordered = [], map = new Map();
+    for (let page = 1; page <= 50; page++) {
+      const url = `https://api.albert.io/templates_v1/${folderId}/question_sets_v1` +
+        `?include=questions_v3&sort=meta.assignment_position&with_meta=question_v3,question_set_v1` +
+        `&meta[context][template][id]=${folderId}&meta[context][user][role]=teacher&meta[context][user][id]=${userId}` +
+        `&page[page]=${page}&page[page_size]=20`;
+      const j = await getJson(url);
+      const qs = new Map((j.included || []).filter(x => x.type === 'question_v3').map(x => [x.id, x]));
+      for (const set of j.data || []) {
+        for (const ref of set.relationships?.questions_v3?.data || []) {
+          const d = qs.get(ref.id);
+          if (d && !map.has(d.id)) { map.set(d.id, buildQuestion(d)); ordered.push(d.id); }
+        }
+      }
+      const total = j.meta?.page?.total_pages || 1;
+      if (page >= total || !(j.data || []).length) break;
+    }
+    let name = 'albert_folder';
+    try { name = (await getJson(`https://api.albert.io/templates_v1/${folderId}`)).data?.attributes?.name || name; } catch (e) {}
+    return { ordered, map, name };
+  }
+
+  // A report page: the questions in the assignment the report is filtered to.
+  async function reportQuestions(reportId) {
+    const meta = (await gql('reportMetaData', Q_META, { id: reportId })).report;
+    const af = meta.filters.find(f => f.type === 'assignments' && f.field === 'id');
+    if (!af || af.values.length !== 1) throw new Error('Filter the report to exactly one assignment first.');
+    const baseFilters = meta.filters
+      .filter(f => !['students', 'questions', 'standard_sets', 'standards'].includes(f.type))
+      .map(f => { const o = { type: f.type, operator: f.operator }; if (f.field != null) o.field = f.field; if (f.values != null) o.values = f.values; return o; });
+    let gm = meta.metricInputs?.[0]?.value;
+    if (!gm || !String(gm).trim().startsWith('{')) gm = JSON.stringify({ value: gm || 'canonical' });
+    const rows = await fetchRows(await makeReport(['questions'], baseFilters, QMETRICS, [{ gradingMode: gm }]), { includeQuestion: true });
+    const ordered = rows.map(r => r.primaryDimensionId);
+    const teacherId = baseFilters.find(f => f.type === 'teachers' && f.field === 'id')?.values?.[0] || await myUserId();
+    const map = await fetchQuestionText(ordered, teacherId);
+    rows.forEach(r => { const q = map.get(r.primaryDimensionId); if (q && !q.title) q.title = r.question?.title || ''; });
+    const name = (document.body.innerText.match(/performance on\s*\n?\s*([^\n]+)/i)?.[1] || 'albert_assignment').trim();
+    return { ordered, map, name };
+  }
+
+  async function runQuestionsOnly(setStatus) {
+    setStatus('Loading questions...');
+    const folder = location.pathname.match(/\/folder\/([0-9a-f-]{36})/i);
+    const report = location.pathname.match(/reports\/([0-9a-f-]{36})/i);
+    let r;
+    if (folder) { r = await folderQuestions(folder[1], await myUserId()); setStatus('Loading passages...'); await fillSources(r.map); }
+    else if (report) r = await reportQuestions(report[1]);
+    else throw new Error('Open a folder or an assignment report first.');
+    if (!r.ordered.length) throw new Error('No questions found on this page.');
+
+    saveWorkbook(`${r.name}_questions`, [['Questions', questionsSheet(r.ordered, r.map)]]);
+    const missing = r.ordered.filter(id => !r.map.get(id)?.correct).length;
+    return `Done: ${r.ordered.length} questions` + (missing ? ` (${missing} without an answer key)` : '');
+  }
+
+
+  async function runExport(setStatus) {
+    // 1. Filters of the report open on screen
+    const m = location.pathname.match(/reports\/([0-9a-f-]{36})/i);
+    if (!m) throw new Error('Open an Albert report first.');
+    const meta = (await gql('reportMetaData', Q_META, { id: m[1] })).report;
+    const af = meta.filters.find(f => f.type === 'assignments' && f.field === 'id');
+    if (!af || af.values.length !== 1) throw new Error('Filter the report to exactly one assignment first.');
+
+    const baseFilters = meta.filters
+      .filter(f => !['students', 'questions', 'standard_sets', 'standards'].includes(f.type))
+      .map(f => {
+        const o = { type: f.type, operator: f.operator };
+        if (f.field != null) o.field = f.field;
+        if (f.values != null) o.values = f.values;
+        return o;
+      });
+    // Albert stores this already as a JSON string like {"value":"canonical"}; pass it through unchanged.
+    let gm = meta.metricInputs && meta.metricInputs[0] && meta.metricInputs[0].value;
+    if (!gm || !String(gm).trim().startsWith('{')) gm = JSON.stringify({ value: gm || 'canonical' });
+    const metricInputs = [{ gradingMode: gm }];
+
+    // 2. Students
+    setStatus('Loading students...');
+    const sRows = await fetchRows(await makeReport(['students'], baseFilters, SMETRICS, metricInputs), { includeStudent: true, includeStudentsStudentAssignments: true });
+    const students = sRows.map(r => ({
+      cls: [...new Set((r.studentsStudentAssignments || []).flatMap(sa => (sa.classroomAssignments || []).map(c => c.classroom?.name)).filter(Boolean))].join('; '),
+      id: r.primaryDimensionId,
+      name: `${r.student?.lastName || ''}, ${r.student?.firstName || ''}`.replace(/\(Student\)\s*/g, '').replace(/\s+/g, ' ').trim().replace(/^, |, $/g, ''),
+    })).sort((a, b) => a.name.localeCompare(b.name));
+
+    // 3. Questions (column order)
+    setStatus('Loading questions...');
+    const qRows = await fetchRows(await makeReport(['questions'], baseFilters, QMETRICS, metricInputs), { includeQuestion: true });
+    const questions = qRows.map(r => ({ id: r.primaryDimensionId, title: r.question?.title || r.primaryDimensionId }));
+    const known = new Set(questions.map(q => q.id));
+
+    // 4. Results: one report per student, several students at a time
+    const cells = new Map();
+    const failed = [];
+    let done = 0, next = 0;
+    async function worker() {
+      while (next < students.length) {
+        const s = students[next++];
+        try {
+          const rep = await makeReport(['questions'],
+            [...baseFilters, { type: 'students', field: 'id', operator: 'equals', values: [s.id] }], QMETRICS, metricInputs);
+          for (const r of await fetchRows(rep, { includeQuestion: true })) {
+            cells.set(s.id + '|' + r.primaryDimensionId, r.metrics);
+            if (!known.has(r.primaryDimensionId)) {
+              known.add(r.primaryDimensionId);
+              questions.push({ id: r.primaryDimensionId, title: r.question?.title || r.primaryDimensionId });
+            }
+          }
+        } catch (e) {
+          console.warn(`[Albert export] skipped ${s.name}: ${e.message}`);
+          failed.push(s.name);
+        }
+        setStatus(`Students done: ${++done} of ${students.length}`);
+      }
+    }
+    setStatus(`Students done: 0 of ${students.length}`);
+    await Promise.all(Array.from({ length: Math.min(PARALLEL, students.length) }, worker));
+
+    // 5. Full question text, answer key, explanation and passages
+    setStatus('Loading questions and answer key...');
+    const teacherId = baseFilters.find(f => f.type === 'teachers' && f.field === 'id')?.values?.[0];
+    const text = await fetchQuestionText(questions.map(q => q.id), teacherId);
+
+    // 6. Excel: Results (students x questions) + Questions (answer key)
+    const header = ['Student', 'Class', ...questions.map((q, i) => `Q${i + 1} ${q.title}`), 'Total', 'Possible'];
+    const rows = [header];
+    for (const s of students) {
+      const pts = questions.map(q => failed.includes(s.name) ? 'ERROR' : score(cells.get(s.id + '|' + q.id)));
+      const total = Math.round(pts.reduce((t, v) => t + (typeof v === 'number' ? v : 0), 0) * 100) / 100;
+      rows.push([s.name, s.cls, ...pts, total, questions.length]);
+    }
+    const results = XLSX.utils.aoa_to_sheet(rows);
+    results['!cols'] = [{ wch: 24 }, { wch: 22 }, ...questions.map(() => ({ wch: 14 })), { wch: 7 }, { wch: 8 }];
+
+    const title = (document.body.innerText.match(/performance on\s*\n?\s*([^\n]+)/i)?.[1] || 'albert_assignment').trim();
+    saveWorkbook(title, [['Results', results], ['Questions', questionsSheet(questions.map(q => q.id), text)]]);
+
+    return `Done: ${students.length} students x ${questions.length} questions` +
+      (failed.length ? ` (${failed.length} failed - see console)` : '');
+  }
+
+  // ---------- Student answers: what each student chose or wrote ----------
+  function writtenText(c) {
+    if (c && typeof c.text === 'string' && c.text.trim()) return c.text.trim();
+    try {
+      const walk = n => Array.isArray(n) ? n.map(walk).join('\n') : (typeof n.text === 'string' ? n.text : (n.children || []).map(walk).join(''));
+      return walk(JSON.parse(c.raw)).trim();
+    } catch (e) { return ''; }
+  }
+
+  function answerText(q, content) {
+    if (content == null) return '';
+    if (/free|short|essay/.test(q.question_type || '') || (content && (content.raw || typeof content.text === 'string'))) return writtenText(content);
+    if (Array.isArray(q.rows) && q.rows.length) {                       // two-way
+      const L = plain(q.header_left) || 'Left', R = plain(q.header_right) || 'Right';
+      return q.rows.map((r, k) => { const c = r.columns || {}; return `${k + 1}. ${content[c.left?.id] ? L : content[c.right?.id] ? R : '-'}`; }).join('; ');
+    }
+    if (Array.isArray(q.dropdowns) && q.dropdowns.length) {             // dropdown fill-in
+      return [...q.dropdowns].sort((x, y) => (x.position ?? 0) - (y.position ?? 0))
+        .map(d => plain((d.choices || []).find(c => c.id === content[d.id])?.value || '-')).join(' / ');
+    }
+    if (Array.isArray(q.options) && q.options.length) {                 // multiple choice, sentence selection
+      const picked = q.options.map((o, k) => (content[o.id] ? k : -1)).filter(k => k >= 0);
+      if (q.question_type === 'snippet-selection') return picked.map(k => plain(q.options[k].value)).join(' | ');
+      return picked.map(k => q.options[k].label || letter(k)).join(', ');
+    }
+    return JSON.stringify(content);
+  }
+
+  async function runAnswers(setStatus) {
+    const m = location.pathname.match(/reports\/([0-9a-f-]{36})/i);
+    if (!m) throw new Error('Open an Albert report first.');
+    const meta = (await gql('reportMetaData', Q_META, { id: m[1] })).report;
+    const af = meta.filters.find(f => f.type === 'assignments' && f.field === 'id');
+    if (!af || af.values.length !== 1) throw new Error('Filter the report to exactly one assignment first.');
+    const assignmentId = af.values[0];
+    const baseFilters = meta.filters
+      .filter(f => !['students', 'questions', 'standard_sets', 'standards'].includes(f.type))
+      .map(f => { const o = { type: f.type, operator: f.operator }; if (f.field != null) o.field = f.field; if (f.values != null) o.values = f.values; return o; });
+    let gm = meta.metricInputs?.[0]?.value;
+    if (!gm || !String(gm).trim().startsWith('{')) gm = JSON.stringify({ value: gm || 'canonical' });
+    const metricInputs = [{ gradingMode: gm }];
+
+    setStatus('Loading students...');
+    const sRows = await fetchRows(await makeReport(['students'], baseFilters, SMETRICS, metricInputs), { includeStudent: true, includeStudentsStudentAssignments: true });
+    const students = sRows.map(r => {
+      const cls = (r.studentsStudentAssignments || []).flatMap(sa => (sa.classroomAssignments || []).map(c => c.classroom)).filter(Boolean);
+      return {
+        id: r.primaryDimensionId,
+        name: `${r.student?.lastName || ''}, ${r.student?.firstName || ''}`.replace(/\(Student\)\s*/g, '').replace(/\s+/g, ' ').trim().replace(/^, |, $/g, ''),
+        cls: [...new Set(cls.map(c => c.name))].join('; '),
+        clsId: cls[0]?.id,
+      };
+    }).sort((a, b) => a.name.localeCompare(b.name));
+
+    setStatus('Loading questions...');
+    const qRows = await fetchRows(await makeReport(['questions'], baseFilters, QMETRICS, metricInputs), { includeQuestion: true });
+    const order = qRows.map(r => r.primaryDimensionId);
+    const titles = new Map(qRows.map(r => [r.primaryDimensionId, r.question?.title || '']));
+
+    // Same request Albert's grading screen makes for one student.
+    const qAttr = new Map(), answers = new Map(), failed = [];
+    let done = 0, next = 0;
+    async function worker() {
+      while (next < students.length) {
+        const s = students[next++];
+        try {
+          const url = `https://api.albert.io/assignments_v3/${assignmentId}?` + [
+            s.clsId ? `filter[included][classrooms_v1][id]=${s.clsId}` : null,
+            `filter[included][students_v2][id]=${s.id}`,
+            'filter[included][guesses_v1][question_v3][id][null]=false',
+            `filter[included][guesses_v1][student_v2][id]=${s.id}`,
+            'include=classrooms_v1,students_v2,question_sets_v1,guesses_v1.question_v3',
+          ].filter(Boolean).join('&');
+          const j = await getJson(url);
+          const best = new Map();
+          for (const x of j.included || []) {
+            if (x.type === 'question_v3' && !qAttr.has(x.id)) qAttr.set(x.id, x.attributes || {});
+            if (x.type !== 'guess_v1') continue;
+            const qid = x.relationships?.question_v3?.data?.id, a = x.attributes || {};
+            const cur = best.get(qid);
+            if (!cur || (a.attempt_number ?? 0) > (cur.attempt_number ?? 0)) best.set(qid, a);   // latest attempt
+          }
+          answers.set(s.id, best);
+        } catch (e) {
+          console.warn(`[Albert export] skipped ${s.name}: ${e.message}`);
+          failed.push(s.name);
+        }
+        setStatus(`Students done: ${++done} of ${students.length}`);
+      }
+    }
+    setStatus(`Students done: 0 of ${students.length}`);
+    await Promise.all(Array.from({ length: Math.min(PARALLEL, students.length) }, worker));
+
+    for (const id of qAttr.keys()) if (!order.includes(id)) order.push(id);
+    const qLabel = (id, i) => `Q${i + 1} ${titles.get(id) || plain(qAttr.get(id)?.title) || ''}`.trim();
+
+    // Sheet 1: written responses
+    const written = order.map((id, i) => [id, i]).filter(([id]) => /free|short|essay/.test(qAttr.get(id)?.question_type || ''));
+    const w = [['Student', 'Class', 'Question', 'Response', 'Words', 'Albert status']];
+    for (const [id, i] of written) {
+      for (const s of students) {
+        if (failed.includes(s.name)) { w.push([s.name, s.cls, qLabel(id, i), 'ERROR', '', '']); continue; }
+        const g = answers.get(s.id)?.get(id);
+        const text = g ? answerText(qAttr.get(id) || {}, g.content) : '';
+        const status = !g || !text ? 'No response' : g.grade == null ? 'Not graded' : `Graded: ${Math.round(Number(g.grade) * 100)}%`;
+        w.push([s.name, s.cls, qLabel(id, i), cut(text), text ? text.split(/\s+/).filter(Boolean).length : 0, status]);
+      }
+    }
+    const ws1 = XLSX.utils.aoa_to_sheet(w);
+    ws1['!cols'] = [{ wch: 24 }, { wch: 22 }, { wch: 30 }, { wch: 90 }, { wch: 7 }, { wch: 14 }];
+
+    // Sheet 2: every answer each student chose or wrote
+    const c = [['Student', 'Class', ...order.map(qLabel)]];
+    for (const s of students) {
+      if (failed.includes(s.name)) { c.push([s.name, s.cls, ...order.map(() => 'ERROR')]); continue; }
+      const mine = answers.get(s.id) || new Map();
+      c.push([s.name, s.cls, ...order.map(id => cut(mine.has(id) ? answerText(qAttr.get(id) || {}, mine.get(id).content) : ''))]);
+    }
+    const ws2 = XLSX.utils.aoa_to_sheet(c);
+    ws2['!cols'] = [{ wch: 24 }, { wch: 22 }, ...order.map(() => ({ wch: 16 }))];
+
+    const title = (document.body.innerText.match(/performance on\s*\n?\s*([^\n]+)/i)?.[1] || 'albert_assignment').trim();
+    saveWorkbook(`${title}_answers`, [['Written responses', ws1], ['Chosen answers', ws2]]);
+    return `Done: ${students.length} students` + (failed.length ? ` (${failed.length} failed - see console)` : '');
+  }
+
+  // ---------- Buttons ----------
+  const BTN_STYLE = {
+    padding: '10px 16px', color: '#fff', border: 'none', borderRadius: '8px', font: '600 14px system-ui, sans-serif',
+    boxShadow: '0 2px 8px rgba(0,0,0,.25)', cursor: 'pointer',
+  };
+  let box, btnAll, btnQ, btnA;
+  function makeButton(label, color, action) {
+    const b = document.createElement('button');
+    b.textContent = label;
+    Object.assign(b.style, BTN_STYLE, { background: color });
+    b.onclick = async () => {
+      if (b.disabled) return;
+      btnAll.disabled = btnQ.disabled = btnA.disabled = true; b.style.opacity = '0.85';
+      const set = t => { b.textContent = t; log(t); };
+      try { set(await action(set)); }
+      catch (e) { console.error('[Albert export] stopped:', e); set('Export failed - see console'); alert('Albert export stopped: ' + e.message); }
+      finally { setTimeout(() => { btnAll.disabled = btnQ.disabled = btnA.disabled = false; b.style.opacity = '1'; b.textContent = label; }, 6000); }
+    };
+    return b;
+  }
+  function ensureButtons() {
+    const onReports = /\/reports\//.test(location.pathname);
+    const onFolder = /\/folder\/[0-9a-f-]{36}/i.test(location.pathname);
+    if (!box) {
+      box = document.createElement('div');
+      Object.assign(box.style, { position: 'fixed', right: '20px', bottom: '80px', zIndex: 2147483000, display: 'flex', flexDirection: 'column', gap: '8px', alignItems: 'flex-end' });
+      btnAll = makeButton('Export all students', '#1a7f5a', runExport);
+      btnQ = makeButton('Export questions only', '#2b5fad', runQuestionsOnly);
+      btnA = makeButton('Export student answers', '#8a4b0f', runAnswers);
+      box.append(btnAll, btnA, btnQ);
+      document.body.appendChild(box);
+    }
+    box.style.display = onReports || onFolder ? 'flex' : 'none';
+    btnAll.style.display = btnA.style.display = onReports ? 'block' : 'none';
+  }
+  setInterval(ensureButtons, 1000);   // Albert changes pages without reloading
+  ensureButtons();
+})();
