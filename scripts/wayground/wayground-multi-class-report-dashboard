@@ -1,0 +1,5613 @@
+// ==UserScript==
+// @name         Wayground Multi-Class Report Dashboard
+// @namespace    https://wayground.com/
+// @version      1.1.0
+// @description  Combines selected Wayground reports, compares them with saved class rosters, and displays a multi-class dashboard.
+// @author       Teacher Tool
+// @match        https://wayground.com/admin/reports*
+// @match        https://wayground.com/session/admin/reports*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_deleteValue
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // ========================================================================
+  // 1. CONFIGURATION
+  // ========================================================================
+
+    const CONFIG = {
+    periods: ['1', '2', '3', '4', '6'],
+    mixedPeriod: 'mixed',
+    threshold: 70,
+    buttonId: 'wgmc-open-button',
+    overlayId: 'wgmc-overlay',
+    styleId: 'wgmc-styles',
+    fetchRetries: 2,
+    storage: {
+      roster: 'wgmc-roster-v1',
+      aliases: 'wgmc-aliases-v1',
+      assignments: 'wgmc-period-assignments-v1',
+      dashboard: 'wgmc-dashboard-v1',
+      possibleOverride: 'wgmc-possible-points-override-v1',
+    },
+  };
+
+    const state = {
+    activeTab: 'needs',
+    period: 'all',
+    search: '',
+    threshold: CONFIG.threshold,
+    statusFilter: 'all',
+    sortField: 'student',
+    sortDirection: 'asc',
+    selectedReportIds: new Set(),
+  };
+
+  // ========================================================================
+  // 2. GENERAL UTILITIES
+  // ========================================================================
+
+  function clean(value) {
+    return String(value ?? '').replace(/\s+/g, ' ').trim();
+  }
+
+  function asNumber(value, fallback = 0) {
+    const number = Number(value);
+    return Number.isFinite(number) ? number : fallback;
+  }
+
+  function round(value, places = 1) {
+    const factor = 10 ** places;
+    return Math.round((asNumber(value) + Number.EPSILON) * factor) / factor;
+  }
+
+  function formatPercent(value) {
+    return `${round(value, 1)}%`;
+  }
+
+  function makeElement(tag, className = '', text = undefined) {
+    const element = document.createElement(tag);
+
+    if (className) {
+      element.className = className;
+    }
+
+    if (text !== undefined) {
+      element.textContent = text;
+    }
+
+    return element;
+  }
+
+  function delay(milliseconds) {
+    return new Promise((resolve) => setTimeout(resolve, milliseconds));
+  }
+
+  function debounce(callback, wait = 150) {
+    let timer;
+
+    return (...args) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => callback(...args), wait);
+    };
+  }
+
+  function unique(values) {
+    return [...new Set(values.filter(Boolean))];
+  }
+
+  function escapeCsv(value) {
+    const text = String(value ?? '');
+
+    return /[",\r\n]/.test(text)
+      ? `"${text.replace(/"/g, '""')}"`
+      : text;
+  }
+
+  function sanitizeFilename(value) {
+    return clean(value)
+      .replace(/[\\/:*?"<>|]+/g, '-')
+      .replace(/\.+$/g, '')
+      .slice(0, 100)
+      || 'Wayground Multi-Class Report';
+  }
+
+  function copyText(text, button) {
+    navigator.clipboard.writeText(text).then(() => {
+      const original = button.textContent;
+      button.textContent = 'Copied';
+
+      setTimeout(() => {
+        button.textContent = original;
+      }, 1200);
+    }).catch(() => {
+      window.prompt('Copy this text:', text);
+    });
+  }
+
+  function downloadCsv(filename, rows) {
+    const csv = rows
+      .map((row) => row.map(escapeCsv).join(','))
+      .join('\r\n');
+
+    const blob = new Blob(
+      [`\uFEFF${csv}`],
+      {
+        type: 'text/csv;charset=utf-8',
+      },
+    );
+
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+
+    anchor.href = url;
+    anchor.download = filename;
+
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+
+    setTimeout(() => {
+      URL.revokeObjectURL(url);
+    }, 1000);
+  }
+
+  // ========================================================================
+  // 3. TAMPERMONKEY STORAGE
+  // ========================================================================
+
+  function loadValue(key, fallback) {
+    try {
+      return GM_getValue(key, fallback);
+    } catch (error) {
+      console.warn(
+        '[WGMC] Could not load saved value.',
+        error,
+      );
+
+      return fallback;
+    }
+  }
+
+  function saveValue(key, value) {
+    GM_setValue(key, value);
+  }
+
+  function deleteValue(key) {
+    GM_deleteValue(key);
+  }
+
+  function loadRoster() {
+    const saved = loadValue(
+      CONFIG.storage.roster,
+      null,
+    );
+
+    return saved?.students
+      ? saved
+      : {
+        importedAt: null,
+        students: [],
+      };
+  }
+
+  function loadAliases() {
+    return loadValue(
+      CONFIG.storage.aliases,
+      {},
+    );
+  }
+
+  function loadAssignments() {
+    return loadValue(
+      CONFIG.storage.assignments,
+      {},
+    );
+  }
+
+  function loadSavedDashboard() {
+    return loadValue(
+      CONFIG.storage.dashboard,
+      null,
+    );
+  }
+
+  // ========================================================================
+  // 4. NAME NORMALIZATION AND MATCHING
+  // ========================================================================
+
+  function normalizeName(value) {
+    return clean(value)
+      .replace(/^\(student\)\s*/i, '')
+      .replace(/\s+\([^()]+\)\s*$/g, '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[’']/g, '')
+      .replace(/[-_/.,]+/g, ' ')
+      .replace(/[^a-z0-9\s]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function aliasKey(period, waygroundName) {
+    return `${period}|${normalizeName(waygroundName)}`;
+  }
+
+  function levenshtein(left, right) {
+    const a = normalizeName(left);
+    const b = normalizeName(right);
+
+    if (!a) {
+      return b.length;
+    }
+
+    if (!b) {
+      return a.length;
+    }
+
+    const row = Array.from(
+      {
+        length: b.length + 1,
+      },
+      (_, index) => index,
+    );
+
+    for (let i = 1; i <= a.length; i += 1) {
+      let previous = row[0];
+      row[0] = i;
+
+      for (let j = 1; j <= b.length; j += 1) {
+        const saved = row[j];
+
+        row[j] = Math.min(
+          row[j] + 1,
+          row[j - 1] + 1,
+          previous + (
+            a[i - 1] === b[j - 1]
+              ? 0
+              : 1
+          ),
+        );
+
+        previous = saved;
+      }
+    }
+
+    return row[b.length];
+  }
+
+  function nameSimilarity(left, right) {
+    const a = normalizeName(left);
+    const b = normalizeName(right);
+    const longest = Math.max(
+      a.length,
+      b.length,
+    );
+
+    return longest
+      ? 1 - (levenshtein(a, b) / longest)
+      : 0;
+  }
+
+  function suggestedRosterMatches(
+    name,
+    rosterStudents,
+  ) {
+    return rosterStudents
+      .map((student) => {
+        const candidates = [
+          student.officialName,
+          student.nicknameName,
+        ].filter(Boolean);
+
+        const similarity = Math.max(
+          ...candidates.map(
+            (candidate) => nameSimilarity(
+              name,
+              candidate,
+            ),
+          ),
+        );
+
+        return {
+          studentId: student.studentId,
+          name: student.officialName,
+          similarity,
+        };
+      })
+      .filter(
+        (match) => match.similarity >= 0.62,
+      )
+      .sort(
+        (a, b) => b.similarity - a.similarity,
+      )
+      .slice(0, 3);
+  }
+
+  // ========================================================================
+  // 5. ROSTER IMPORT
+  // ========================================================================
+
+  function parseCsv(text) {
+    const rows = [];
+    let row = [];
+    let field = '';
+    let quoted = false;
+
+    const source = String(text ?? '')
+      .replace(/^\uFEFF/, '');
+
+    for (
+      let index = 0;
+      index < source.length;
+      index += 1
+    ) {
+      const character = source[index];
+
+      if (quoted) {
+        if (
+          character === '"'
+          && source[index + 1] === '"'
+        ) {
+          field += '"';
+          index += 1;
+        } else if (character === '"') {
+          quoted = false;
+        } else {
+          field += character;
+        }
+      } else if (character === '"') {
+        quoted = true;
+      } else if (character === ',') {
+        row.push(field);
+        field = '';
+      } else if (character === '\n') {
+        row.push(
+          field.replace(/\r$/, ''),
+        );
+
+        if (
+          row.some(
+            (value) => clean(value),
+          )
+        ) {
+          rows.push(row);
+        }
+
+        row = [];
+        field = '';
+      } else {
+        field += character;
+      }
+    }
+
+    row.push(
+      field.replace(/\r$/, ''),
+    );
+
+    if (
+      row.some(
+        (value) => clean(value),
+      )
+    ) {
+      rows.push(row);
+    }
+
+    return rows;
+  }
+
+  function normalizedHeader(value) {
+    return clean(value)
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '');
+  }
+
+  function importRosterCsv(csvText) {
+    const rows = parseCsv(csvText);
+
+    if (rows.length < 2) {
+      throw new Error(
+        'The roster CSV does not contain any student rows.',
+      );
+    }
+
+    const headers = rows[0].map(
+      normalizedHeader,
+    );
+
+    const required = {
+      studentId: 'studentid',
+      period: 'period',
+      firstName: 'studentfirst',
+      nickname: 'studentnickname',
+      lastName: 'studentlast',
+    };
+
+    const columns = Object.fromEntries(
+      Object.entries(required).map(
+        ([field, header]) => [
+          field,
+          headers.indexOf(header),
+        ],
+      ),
+    );
+
+    const missing = Object.entries(columns)
+      .filter(
+        ([, index]) => index < 0,
+      )
+      .map(
+        ([field]) => field,
+      );
+
+    if (missing.length) {
+      throw new Error(
+        'Required headers: Student ID, Period, StudentFirst, StudentNickname, StudentLast.',
+      );
+    }
+
+    const students = [];
+    const warnings = [];
+    const seenIds = new Set();
+
+    rows.slice(1).forEach(
+      (row, rowIndex) => {
+        const studentId = clean(
+          row[columns.studentId],
+        );
+
+        const period = clean(
+          row[columns.period],
+        )
+          .replace(
+            /(?:st|nd|rd|th)?\s*(?:hour|period)?$/i,
+            '',
+          )
+          .trim();
+
+        const firstName = clean(
+          row[columns.firstName],
+        );
+
+        const nickname = clean(
+          row[columns.nickname],
+        );
+
+        const lastName = clean(
+          row[columns.lastName],
+        );
+
+        const line = rowIndex + 2;
+
+        if (
+          !studentId
+          && !firstName
+          && !lastName
+        ) {
+          return;
+        }
+
+        if (
+          !studentId
+          || !firstName
+          || !lastName
+        ) {
+          warnings.push(
+            `Row ${line}: missing Student ID, first name, or last name.`,
+          );
+
+          return;
+        }
+
+        if (
+          !CONFIG.periods.includes(period)
+        ) {
+          warnings.push(
+            `Row ${line}: unsupported period “${period}”.`,
+          );
+
+          return;
+        }
+
+        if (
+          seenIds.has(studentId)
+        ) {
+          warnings.push(
+            `Row ${line}: duplicate Student ID ${studentId}.`,
+          );
+
+          return;
+        }
+
+        seenIds.add(studentId);
+
+        const officialName = clean(
+          `${firstName} ${lastName}`,
+        );
+
+        const nicknameName = nickname
+          ? clean(`${nickname} ${lastName}`)
+          : '';
+
+        students.push({
+          studentId,
+          period,
+          firstName,
+          nickname,
+          lastName,
+          officialName,
+          nicknameName,
+          normalizedOfficialName: normalizeName(
+            officialName,
+          ),
+          normalizedNicknameName: normalizeName(
+            nicknameName,
+          ),
+        });
+      },
+    );
+
+    if (!students.length) {
+      throw new Error(
+        warnings[0]
+        || 'No valid roster students were found.',
+      );
+    }
+
+    return {
+      importedAt: new Date().toISOString(),
+      students,
+      warnings,
+    };
+  }
+
+  function rosterCounts(roster) {
+    return Object.fromEntries(
+      CONFIG.periods.map(
+        (period) => [
+          period,
+          roster.students.filter(
+            (student) => (
+              student.period === period
+            ),
+          ).length,
+        ],
+      ),
+    );
+  }
+
+  // ========================================================================
+  // 6. MY REPORTS TABLE AND SELECTION CHECKBOXES
+  // ========================================================================
+
+  function getReportRows() {
+    return [
+      ...document.querySelectorAll(
+        'tbody tr, [data-testid^="reports-table-mobile-row-"]',
+      ),
+    ].filter(
+      (row) => row.querySelector(
+        '[data-testid="activity-card-title"]',
+      ),
+    );
+  }
+
+  function reportIdFromRow(row) {
+    const checkbox = row.querySelector(
+      'input.wgmc-report-checkbox',
+    );
+
+    if (checkbox?.dataset.reportId) {
+      return checkbox.dataset.reportId;
+    }
+
+    const rowTestId = row.getAttribute(
+      'data-testid',
+    ) || '';
+
+    const rowMatch = rowTestId.match(
+      /^reports-table-mobile-row-(.+)$/,
+    );
+
+    if (rowMatch) {
+      return rowMatch[1];
+    }
+
+    const card = row.querySelector(
+      '[data-testid^="activity-card-"]',
+    );
+
+    return (
+      card?.getAttribute('data-testid')
+      || ''
+    ).replace(
+      /^activity-card-/,
+      '',
+    );
+  }
+
+  function injectReportCheckboxes() {
+    getReportRows().forEach((row) => {
+      const reportId = reportIdFromRow(row);
+
+      if (
+        !reportId
+        || row.querySelector(
+          'input.wgmc-report-checkbox',
+        )
+      ) {
+        return;
+      }
+
+      const checkbox = document.createElement(
+        'input',
+      );
+
+      checkbox.type = 'checkbox';
+      checkbox.className = 'wgmc-report-checkbox';
+      checkbox.dataset.reportId = reportId;
+
+      checkbox.checked = state
+        .selectedReportIds
+        .has(reportId);
+
+      checkbox.title = 'Include this report in the multi-class dashboard';
+
+      checkbox.setAttribute(
+        'aria-label',
+        'Select report for multi-class dashboard',
+      );
+
+
+
+      // Prevent checkbox interactions from opening the Wayground report.
+      [
+        'click',
+        'mousedown',
+        'mouseup',
+        'pointerdown',
+        'pointerup',
+      ].forEach((eventName) => {
+        checkbox.addEventListener(
+          eventName,
+          (event) => {
+            event.stopPropagation();
+          },
+        );
+      });
+
+
+
+
+      checkbox.addEventListener(
+        'change',
+        () => {
+          if (checkbox.checked) {
+            state.selectedReportIds.add(
+              reportId,
+            );
+          } else {
+            state.selectedReportIds.delete(
+              reportId,
+            );
+          }
+        },
+      );
+
+      const target = row.querySelector(
+        '[data-testid^="activity-card-"]',
+      )
+        || row.firstElementChild
+        || row;
+
+      target.prepend(checkbox);
+    });
+  }
+
+  function extractReportRow(row) {
+    const checkbox = row.querySelector(
+      'input.wgmc-report-checkbox',
+    );
+
+    const cells = [
+      ...row.querySelectorAll(
+        ':scope > td',
+      ),
+    ];
+
+    const title = clean(
+      row.querySelector(
+        '[data-testid="activity-card-title"]',
+      )?.textContent,
+    );
+
+    const reportId = reportIdFromRow(row);
+
+    if (
+      !checkbox
+      || !title
+      || !reportId
+    ) {
+      return null;
+    }
+
+    const paragraphs = [
+      ...row.querySelectorAll('p'),
+    ].map(
+      (element) => clean(
+        element.textContent,
+      ),
+    );
+
+    const date = clean(
+      cells[1]?.textContent,
+    )
+      || paragraphs.find(
+        (text) => (
+          /^(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b/i
+            .test(text)
+        ),
+      )
+      || '';
+
+    const participantText = clean(
+      cells[2]?.textContent,
+    )
+      || paragraphs.find(
+        (text) => (
+          /^\d+\s+(?:student|participant)s?$/i
+            .test(text)
+        ),
+      )
+      || '';
+
+    const gameCode = clean(
+      cells[3]?.textContent,
+    )
+      || paragraphs.find(
+        (text) => /^\d{6}$/.test(text),
+      )
+      || '';
+
+    return {
+      reportId,
+      title,
+      date,
+      participantsShown: asNumber(
+        participantText,
+      ),
+      gameCode,
+      checked: checkbox.checked,
+      disabled: checkbox.disabled,
+    };
+  }
+
+  function getSelectedReports() {
+    return getReportRows()
+      .map(extractReportRow)
+      .filter(
+        (report) => (
+          report?.checked
+          && !report.disabled
+        ),
+      );
+  }
+
+  function detectPeriod(title) {
+    const text = clean(title);
+
+    const match = text.match(
+      /(?:^|\b)([12346])(?:st|nd|rd|th)?\s*(?:hour|period)\b/i,
+    )
+      || text.match(
+        /\b(?:hour|period)\s*([12346])\b/i,
+      )
+      || text.match(
+        /(?:^|\b)([12346])(?:st|nd|rd|th)?\s*hr\b/i,
+      );
+
+    return match
+      ? match[1]
+      : '';
+  }
+
+  // ========================================================================
+  // 7. REPORT API COLLECTION
+  // ========================================================================
+
+  function responseSummaryForAttempt(
+    player,
+    attempt,
+    attemptIndex,
+  ) {
+    const playerAttempts = (
+      player?.agg?.playerAttempts
+      || []
+    );
+
+    const attemptId = (
+      attempt.id
+      || attempt.mongoId
+    );
+
+    const aggregate = playerAttempts.find(
+      (item) => (
+        item.attemptId === attemptId
+      ),
+    )
+      || playerAttempts[attemptIndex]
+      || null;
+
+    return aggregate?.responses?.[0]
+      || {};
+  }
+
+  function normalizeAttempt(
+    player,
+    attempt,
+    attemptIndex,
+    report,
+    gameInfo,
+  ) {
+    const summary = responseSummaryForAttempt(
+      player,
+      attempt,
+      attemptIndex,
+    );
+
+    const distribution = (
+      summary.distribution
+      || {}
+    );
+
+    const detectedPossible = asNumber(
+  attempt.totalPossibleMarks,
+  asNumber(
+    summary.attemptedMarks,
+    asNumber(
+      gameInfo?.quizOptions
+        ?.questionsPerAttempt,
+      0,
+    ),
+  ),
+);
+
+const manualOverride = asNumber(
+  loadValue(
+    CONFIG.storage.possibleOverride,
+    0,
+  ),
+  0,
+);
+
+const possible = manualOverride > 0
+  ? manualOverride
+  : detectedPossible;
+
+    const points = asNumber(
+      attempt.marks,
+      asNumber(
+        summary.marks,
+        0,
+      ),
+    );
+
+    const responded = asNumber(
+      attempt.totalResponses,
+      asNumber(
+        summary.responses,
+        0,
+      ),
+    );
+
+    const questionCount = asNumber(
+      gameInfo?.quizOptions
+        ?.questionsPerAttempt,
+      possible,
+    );
+
+    const correct = asNumber(
+      distribution.correct,
+      asNumber(
+        attempt.totalCorrect,
+        0,
+      ),
+    );
+
+    const partial = asNumber(
+      distribution.partial,
+      asNumber(
+        attempt.totalPartiallyCorrect,
+        0,
+      ),
+    );
+
+    const incorrect = asNumber(
+      distribution.incorrect,
+      Math.max(
+        0,
+        responded - correct - partial,
+      ),
+    );
+
+    const unattempted = Math.max(
+      0,
+      questionCount - responded,
+    );
+
+    return {
+      reportId: report.reportId,
+      reportTitle: report.title,
+      period: report.period,
+      attemptId: attempt.id
+        || attempt.mongoId
+        || `${report.reportId}-${attemptIndex}`,
+      status: clean(attempt.status)
+        || 'attempted',
+      points: round(points, 2),
+detectedPossible: round(
+  detectedPossible,
+  2,
+),
+possible: round(possible, 2),
+percent: possible > 0
+        ? round(
+          (points / possible) * 100,
+          1,
+        )
+        : 0,
+      correct,
+      partial,
+      incorrect,
+      unattempted,
+      gameScore: asNumber(
+        attempt.score,
+        asNumber(
+          summary.score,
+          0,
+        ),
+      ),
+      timeTakenMs: asNumber(
+        summary.timeTaken,
+        0,
+      ),
+      completed: Boolean(
+        attempt.isOver,
+      ) || clean(
+        attempt.status,
+      ).toLowerCase() === 'submitted',
+      timestamp: attempt.lastPlayedAt
+        || attempt.createdAt
+        || attempt.startedAt
+        || '',
+    };
+  }
+
+  function normalizeReportPayload(
+    report,
+    payload,
+  ) {
+    const data = payload?.data;
+
+    if (
+      !data?.players
+      || !Array.isArray(data.players)
+    ) {
+      throw new Error(
+        'Wayground returned an unexpected report format.',
+      );
+    }
+
+    const gameInfo = data.gameInfo || {};
+
+    const players = data.players.map(
+      (player) => {
+        const waygroundName = clean(
+          player.displayName,
+        )
+          || clean(
+            `${player.firstName || ''} ${player.lastName || ''}`,
+          )
+          || clean(
+            player.attempts?.[0]?.name,
+          )
+          || 'Unknown participant';
+
+        const attempts = (
+          player.attempts
+          || []
+        ).map(
+          (attempt, index) => (
+            normalizeAttempt(
+              player,
+              attempt,
+              index,
+              report,
+              gameInfo,
+            )
+          ),
+        );
+
+        return {
+          participantKey: clean(
+            player.userId
+            || player.attemptGroupId
+            || player.key
+            || waygroundName,
+          ),
+          waygroundName,
+          normalizedWaygroundName:
+            normalizeName(waygroundName),
+          hasStarted: Boolean(
+            player.hasStarted,
+          ) || attempts.length > 0,
+          attempts,
+        };
+      },
+    );
+
+    return {
+      reportId: report.reportId,
+      title: clean(
+        gameInfo.name
+        || gameInfo.assignmentTitle
+        || report.title,
+      ),
+      listingTitle: report.title,
+      date: report.date,
+      period: report.period,
+      gameCode: clean(
+        gameInfo.code
+        || report.gameCode,
+      ),
+      quizName: clean(
+        gameInfo.quizName,
+      ),
+      questionsPerAttempt: asNumber(
+        gameInfo?.quizOptions
+          ?.questionsPerAttempt,
+        0,
+      ),
+      collectedAt: new Date()
+        .toISOString(),
+      players,
+    };
+  }
+
+
+
+  function waygroundPlainText(value) {
+    const holder = document.createElement('div');
+    holder.innerHTML = String(value ?? '')
+      .replace(/<blank\b[^>]*>\s*<\/blank>/gi, ' _____ ')
+      .replace(/<blank\b[^>]*\/?>/gi, ' _____ ');
+    return clean(holder.textContent || holder.innerText || '');
+  }
+
+  function normalizeQuestionPayload(payload) {
+    const data = payload?.data;
+    if (!Array.isArray(data?.questions)) {
+      throw new Error('Wayground returned an unexpected question-report format.');
+    }
+
+    const aggregates = new Map(
+      (data.aggregations?.questions || []).map((item) => [
+        clean(item.questionId),
+        item,
+      ]),
+    );
+
+    return data.questions.map((question, index) => {
+      const structure = question.structure || {};
+      const type = clean(question.type).toUpperCase();
+      const aggregate = aggregates.get(clean(question._id)) || {};
+      const answer = structure.answer;
+      const correctIndexes = new Set();
+      const correctOptionIds = new Set();
+
+      if (type === 'MCQ' || type === 'MSQ') {
+        const answers = Array.isArray(answer) ? answer : [answer];
+
+        answers.forEach((item) => {
+          if (Number.isInteger(item)) correctIndexes.add(item);
+        });
+      }
+
+      (Array.isArray(answer) ? answer : [answer]).forEach((item) => {
+        if (!item || typeof item !== 'object') return;
+
+        const ids = Array.isArray(item.optionId)
+          ? item.optionId
+          : [item.optionId];
+
+        ids
+          .filter(Boolean)
+          .forEach((id) => correctOptionIds.add(clean(id)));
+      });
+
+      const options = (structure.options || []).map(
+        (option, optionIndex) => {
+          const optionId = clean(
+            option.id || option._id || optionIndex,
+          );
+
+          return {
+            id: optionId,
+            label: String.fromCharCode(65 + optionIndex),
+            text:
+              waygroundPlainText(option.text)
+              || `Option ${optionIndex + 1}`,
+            correct:
+              correctIndexes.has(optionIndex)
+              || correctOptionIds.has(optionId),
+            count: 0,
+          };
+        },
+      );
+
+      const totals = {
+        correct: 0,
+        partial: 0,
+        incorrect: 0,
+        timedout: 0,
+        pending: 0,
+      };
+
+      (aggregate.responses || []).forEach((response) => {
+        const distribution = response.distribution || {};
+
+        totals.correct += asNumber(distribution.correct, 0);
+        totals.partial += asNumber(distribution.partial, 0);
+        totals.incorrect += asNumber(distribution.incorrect, 0);
+        totals.timedout += asNumber(distribution.timedout, 0);
+        totals.pending +=
+          asNumber(distribution.yetToBeGraded, 0)
+          + asNumber(distribution.ungraded, 0);
+      });
+
+      const optionCountsAvailable =
+        type === 'MCQ' || type === 'MSQ';
+
+      if (optionCountsAvailable) {
+        (aggregate.options || []).forEach((attempt) => {
+          (attempt.distribution || []).forEach(
+            (item, optionIndex) => {
+              if (options[optionIndex]) {
+                options[optionIndex].count += asNumber(
+                  item.total,
+                  0,
+                );
+              }
+            },
+          );
+        });
+      }
+
+      let correctAnswer = options
+        .filter((option) => option.correct)
+        .map((option) => option.text)
+        .join('; ');
+
+      if (type === 'MATCH') {
+        const matches = structure.matches || [];
+
+        correctAnswer = (
+          Array.isArray(answer) ? answer : []
+        )
+          .map((matchIndex, optionIndex) => {
+            const left = waygroundPlainText(
+              structure.options?.[optionIndex]?.text,
+            );
+            const right = waygroundPlainText(
+              matches?.[matchIndex]?.text,
+            );
+
+            return left && right
+              ? `${left} → ${right}`
+              : '';
+          })
+          .filter(Boolean)
+          .join(' | ');
+      }
+
+      const totalPossible = asNumber(
+        aggregate.totalPossibleAttempts,
+        totals.correct
+          + totals.partial
+          + totals.incorrect
+          + totals.timedout
+          + totals.pending,
+      );
+
+      const accountedFor =
+        totals.correct
+        + totals.partial
+        + totals.incorrect
+        + totals.timedout
+        + totals.pending;
+
+      return {
+        questionId: clean(question._id),
+        questionNumber: index + 1,
+        type,
+        questionText:
+          waygroundPlainText(structure.query?.text)
+          || `Question ${index + 1}`,
+        correctAnswer:
+          correctAnswer || 'Answer key not available',
+        totalPossible,
+        correct: totals.correct,
+        partial: totals.partial,
+        incorrect: totals.incorrect + totals.timedout,
+        unanswered: Math.max(
+          0,
+          totalPossible - accountedFor,
+        ),
+        options,
+        optionCountsAvailable,
+      };
+    });
+  }
+
+
+  async function fetchReport(report) {
+    const baseUrl =
+      `https://wayground.com/_gameapi/main/public/v1/games/`
+      + encodeURIComponent(report.reportId);
+
+    const reportUrl = `${baseUrl}/report`;
+    const questionsUrl =
+      `${baseUrl}/questions?qId=%5B%5D`;
+
+    let lastError;
+
+    for (
+      let attempt = 0;
+      attempt <= CONFIG.fetchRetries;
+      attempt += 1
+    ) {
+      try {
+        const [
+          reportResponse,
+          questionsResponse,
+        ] = await Promise.all([
+          fetch(reportUrl, {
+            method: 'GET',
+            credentials: 'include',
+            headers: { Accept: 'application/json' },
+          }),
+          fetch(questionsUrl, {
+            method: 'GET',
+            credentials: 'include',
+            headers: { Accept: 'application/json' },
+          }),
+        ]);
+
+        if (!reportResponse.ok) {
+          throw new Error(
+            `Wayground report returned HTTP `
+            + `${reportResponse.status}.`,
+          );
+        }
+
+        if (!questionsResponse.ok) {
+          throw new Error(
+            `Wayground questions returned HTTP `
+            + `${questionsResponse.status}.`,
+          );
+        }
+
+        const [
+          reportPayload,
+          questionsPayload,
+        ] = await Promise.all([
+          reportResponse.json(),
+          questionsResponse.json(),
+        ]);
+
+        if (reportPayload?.success === false) {
+          throw new Error(
+            'Wayground reported that the report request failed.',
+          );
+        }
+
+        if (questionsPayload?.success === false) {
+          throw new Error(
+            'Wayground reported that the question request failed.',
+          );
+        }
+
+        const normalized = normalizeReportPayload(
+          report,
+          reportPayload,
+        );
+
+        normalized.questions =
+          normalizeQuestionPayload(questionsPayload);
+
+        return normalized;
+      } catch (error) {
+        lastError = error;
+
+        if (attempt < CONFIG.fetchRetries) {
+          await delay(500 * (attempt + 1));
+        }
+      }
+    }
+
+    throw lastError;
+  }
+ 
+
+  function chooseBestAttempt(attempts) {
+    return [...attempts].sort(
+      (left, right) => (
+        right.percent - left.percent
+        || right.points - left.points
+        || Number(right.completed)
+          - Number(left.completed)
+        || String(right.timestamp)
+          .localeCompare(
+            String(left.timestamp),
+          )
+      ),
+    )[0] || null;
+  }
+
+  // ========================================================================
+  // 8. ROSTER COMPARISON
+  // ========================================================================
+
+  function exactRosterCandidates(
+    participant,
+    periodRoster,
+  ) {
+    return periodRoster.filter(
+      (student) => (
+        participant.normalizedWaygroundName
+          === student.normalizedOfficialName
+        || (
+          student.normalizedNicknameName
+          && participant
+            .normalizedWaygroundName
+            === student
+              .normalizedNicknameName
+        )
+      ),
+    );
+  }
+
+  function matchParticipant(
+    participant,
+    period,
+    periodRoster,
+    aliases,
+  ) {
+    const savedStudentId = aliases[
+      aliasKey(
+        period,
+        participant.waygroundName,
+      )
+    ];
+
+    if (savedStudentId) {
+      const saved = periodRoster.find(
+        (student) => (
+          student.studentId
+            === savedStudentId
+        ),
+      );
+
+      if (saved) {
+        return {
+          student: saved,
+          matchType: 'saved alias',
+          ambiguous: false,
+        };
+      }
+    }
+
+    const exact = exactRosterCandidates(
+      participant,
+      periodRoster,
+    );
+
+    if (exact.length === 1) {
+      const nickname = (
+        participant.normalizedWaygroundName
+          === exact[0].normalizedNicknameName
+        && exact[0].normalizedNicknameName
+          !== exact[0].normalizedOfficialName
+      );
+
+      return {
+        student: exact[0],
+        matchType: nickname
+          ? 'nickname'
+          : 'official name',
+        ambiguous: false,
+      };
+    }
+
+    return {
+      student: null,
+      matchType: '',
+      ambiguous: exact.length > 1,
+      exactCandidateIds: exact.map(
+        (student) => student.studentId,
+      ),
+      suggestions: suggestedRosterMatches(
+        participant.waygroundName,
+        periodRoster,
+      ),
+    };
+  }
+
+
+
+  function buildAnalysis(
+    rawReports,
+    roster,
+    aliases,
+    failures = [],
+  ) {
+    const records = new Map(
+      roster.students.map(
+        (student) => [
+          student.studentId,
+          {
+            rosterStudent: student,
+            participantNames: [],
+            attempts: [],
+            appearedNotStarted: false,
+            matchTypes: [],
+          },
+        ],
+      ),
+    );
+
+    const unresolvedGroups = new Map();
+
+    rawReports.forEach((report) => {
+      const isMixedReport = (
+        report.period
+        === CONFIG.mixedPeriod
+      );
+
+      const eligibleRoster = isMixedReport
+        ? roster.students
+        : roster.students.filter(
+          (student) => (
+            student.period === report.period
+          ),
+        );
+
+      report.players.forEach(
+        (participant) => {
+          /*
+           * Mixed makeup/retake reports are supplemental.
+           * A participant without an actual attempt should
+           * not affect roster completion or student status.
+           */
+          if (
+            isMixedReport
+            && !participant.attempts.length
+          ) {
+            return;
+          }
+
+          const match = matchParticipant(
+            participant,
+            report.period,
+            eligibleRoster,
+            aliases,
+          );
+
+          if (match.student) {
+            const record = records.get(
+              match.student.studentId,
+            );
+
+            /*
+             * Assign mixed-report attempts to the period
+             * listed in the master roster.
+             */
+            const assignedAttempts =
+              participant.attempts.map(
+                (attempt) => ({
+                  ...attempt,
+                  period:
+                    match.student.period,
+                }),
+              );
+
+            record.participantNames.push(
+              participant.waygroundName,
+            );
+
+            record.attempts.push(
+              ...assignedAttempts,
+            );
+
+            /*
+             * Only regular period reports should establish
+             * that a student appeared but never started.
+             */
+            if (!isMixedReport) {
+              record.appearedNotStarted ||= (
+                !participant.hasStarted
+              );
+            }
+
+            record.matchTypes.push(
+              isMixedReport
+                ? `${match.matchType} · mixed report`
+                : match.matchType,
+            );
+
+            return;
+          }
+
+          const participantIdentity = clean(
+            participant.participantKey
+            || participant
+              .normalizedWaygroundName,
+          );
+
+          const key = [
+            report.period,
+            participantIdentity,
+          ].join('|');
+
+          const group = unresolvedGroups.get(
+            key,
+          ) || {
+            period: report.period,
+            isMixedReport,
+            waygroundName:
+              participant.waygroundName,
+            normalizedWaygroundName:
+              participant
+                .normalizedWaygroundName,
+            participantKey:
+              participant.participantKey,
+            reportTitles: [],
+            reportIds: [],
+            attempts: [],
+            hasStarted: false,
+            ambiguous: match.ambiguous,
+            suggestions:
+              match.suggestions || [],
+          };
+
+          group.reportTitles.push(
+            report.listingTitle
+            || report.title,
+          );
+
+          group.reportIds.push(
+            report.reportId,
+          );
+
+          group.attempts.push(
+            ...participant.attempts,
+          );
+
+          group.hasStarted ||= (
+            participant.hasStarted
+            || participant.attempts.length > 0
+          );
+
+          group.ambiguous ||= (
+            match.ambiguous
+          );
+
+          if (!group.suggestions.length) {
+            group.suggestions = (
+              match.suggestions
+              || []
+            );
+          }
+
+          unresolvedGroups.set(
+            key,
+            group,
+          );
+        },
+      );
+    });
+
+    const students = [
+      ...records.values(),
+    ].map((record) => {
+      const bestAttempt = chooseBestAttempt(
+        record.attempts,
+      );
+
+      const status = bestAttempt
+        ? 'Attempted'
+        : record.participantNames.length
+          ? 'Not started'
+          : 'Missing from report';
+
+      return {
+        ...record,
+        participantNames: unique(
+          record.participantNames,
+        ),
+        matchTypes: unique(
+          record.matchTypes,
+        ),
+        bestAttempt,
+        attemptCount:
+          record.attempts.length,
+        status,
+        needsToTake:
+          status !== 'Attempted',
+      };
+    });
+
+    return {
+      generatedAt: new Date()
+        .toISOString(),
+      rawReports,
+      failures,
+      students,
+      unresolved: [
+        ...unresolvedGroups.values(),
+      ].map(
+        (group) => ({
+          ...group,
+          reportTitles: unique(
+            group.reportTitles,
+          ),
+          reportIds: unique(
+            group.reportIds,
+          ),
+          bestAttempt: chooseBestAttempt(
+            group.attempts,
+          ),
+        }),
+      ),
+    };
+  }
+
+
+
+  function periodSummary(
+    analysis,
+    period,
+  ) {
+    const students = analysis.students.filter(
+      (student) => (
+        student.rosterStudent.period
+          === period
+      ),
+    );
+
+    const attempted = students.filter(
+      (student) => (
+        student.status === 'Attempted'
+      ),
+    );
+
+    const notStarted = students.filter(
+      (student) => (
+        student.status === 'Not started'
+      ),
+    ).length;
+
+    const missing = students.filter(
+      (student) => (
+        student.status
+          === 'Missing from report'
+      ),
+    ).length;
+
+    const average = attempted.length
+      ? attempted.reduce(
+        (sum, student) => (
+          sum
+          + student.bestAttempt.percent
+        ),
+        0,
+      ) / attempted.length
+      : 0;
+
+    return {
+      period,
+      roster: students.length,
+      attempted: attempted.length,
+      notStarted,
+      missing,
+      completion: students.length
+        ? (
+          attempted.length
+          / students.length
+        ) * 100
+        : 0,
+      average,
+    };
+  }
+
+
+
+   function overallSummary(
+    analysis,
+    period = 'all',
+    threshold = CONFIG.threshold,
+  ) {
+    const scopedStudents = (
+      period === 'all'
+        ? analysis.students
+        : analysis.students.filter(
+          (student) => (
+            student.rosterStudent.period
+            === period
+          ),
+        )
+    );
+
+    const attempted = scopedStudents.filter(
+      (student) => (
+        student.status === 'Attempted'
+      ),
+    );
+
+    const needs = scopedStudents.filter(
+      (student) => student.needsToTake,
+    );
+
+    const belowThreshold =
+      attempted.filter(
+        (student) => (
+          student.bestAttempt.percent
+          < threshold
+        ),
+      );
+
+    const average = attempted.length
+      ? attempted.reduce(
+        (sum, student) => (
+          sum
+          + student.bestAttempt.percent
+        ),
+        0,
+      ) / attempted.length
+      : 0;
+
+    const belowThresholdPercent =
+      attempted.length
+        ? (
+          belowThreshold.length
+          / attempted.length
+        ) * 100
+        : 0;
+
+    /*
+     * Mixed unresolved records are included only
+     * in the All periods review count because their
+     * correct period is not yet known.
+     */
+    const unresolvedReview = (
+      period === 'all'
+        ? analysis.unresolved
+        : analysis.unresolved.filter(
+          (item) => (
+            item.period === period
+          ),
+        )
+    );
+
+    const failedReports = (
+      period === 'all'
+        ? analysis.failures
+        : analysis.failures.filter(
+          (failure) => (
+            failure.period === period
+          ),
+        )
+    );
+
+    return {
+      roster: scopedStudents.length,
+      attempted: attempted.length,
+      needs: needs.length,
+      completion: scopedStudents.length
+        ? (
+          attempted.length
+          / scopedStudents.length
+        ) * 100
+        : 0,
+      average,
+      belowThreshold:
+        belowThreshold.length,
+      belowThresholdPercent,
+      threshold,
+      review:
+        unresolvedReview.length
+        + failedReports.length,
+    };
+  }
+
+
+
+  // ========================================================================
+  // 9. COMMON DIALOG UI
+  // ========================================================================
+
+  function closeOverlay() {
+    document.getElementById(
+      CONFIG.overlayId,
+    )?.remove();
+  }
+
+  function createDialog(
+    title,
+    subtitle = '',
+    wide = false,
+  ) {
+    closeOverlay();
+
+    const overlay = makeElement(
+      'div',
+      'wgmc-overlay',
+    );
+
+    overlay.id = CONFIG.overlayId;
+
+    const panel = makeElement(
+      'section',
+      `wgmc-panel${wide ? ' wgmc-panel-wide' : ''}`,
+    );
+
+    const header = makeElement(
+      'header',
+      'wgmc-header',
+    );
+
+    const heading = makeElement('div');
+
+    heading.append(
+      makeElement(
+        'h2',
+        '',
+        title,
+      ),
+    );
+
+    if (subtitle) {
+      heading.append(
+        makeElement(
+          'p',
+          '',
+          subtitle,
+        ),
+      );
+    }
+
+    const close = makeElement(
+      'button',
+      'wgmc-close',
+      '×',
+    );
+
+    close.type = 'button';
+
+    close.setAttribute(
+      'aria-label',
+      'Close',
+    );
+
+    close.addEventListener(
+      'click',
+      closeOverlay,
+    );
+
+    header.append(
+      heading,
+      close,
+    );
+
+    panel.append(header);
+    overlay.append(panel);
+
+    overlay.addEventListener(
+      'click',
+      (event) => {
+        if (event.target === overlay) {
+          closeOverlay();
+        }
+      },
+    );
+
+    document.body.append(overlay);
+
+    return {
+      overlay,
+      panel,
+    };
+  }
+
+  function button(
+    label,
+    className,
+    onClick,
+  ) {
+    const element = makeElement(
+      'button',
+      className,
+      label,
+    );
+
+    element.type = 'button';
+
+    element.addEventListener(
+      'click',
+      onClick,
+    );
+
+    return element;
+  }
+
+  function metric(
+    label,
+    value,
+    tone = '',
+  ) {
+    const card = makeElement(
+      'div',
+      `wgmc-metric ${tone}`,
+    );
+
+    card.append(
+      makeElement(
+        'strong',
+        '',
+        value,
+      ),
+      makeElement(
+        'span',
+        '',
+        label,
+      ),
+    );
+
+    return card;
+  }
+
+  function rosterSummaryText(roster) {
+    if (!roster.students.length) {
+      return 'No roster saved yet.';
+    }
+
+    const counts = rosterCounts(roster);
+
+    return `${roster.students.length} students saved · ${CONFIG.periods.map(
+      (period) => (
+        `P${period}: ${counts[period]}`
+      ),
+    ).join(' · ')}`;
+  }
+
+  // ========================================================================
+  // 10. ROSTER MANAGER UI
+  // ========================================================================
+
+  function showRosterManager() {
+    const roster = loadRoster();
+
+    const {
+      panel,
+    } = createDialog(
+      'Manage Rosters',
+      rosterSummaryText(roster),
+    );
+
+    const body = makeElement(
+      'div',
+      'wgmc-body',
+    );
+
+    const instructions = makeElement(
+      'div',
+      'wgmc-callout',
+    );
+
+    instructions.innerHTML = '<strong>CSV headers:</strong> Student ID, Period, StudentFirst, StudentNickname, StudentLast';
+
+    const fileLabel = makeElement(
+      'label',
+      'wgmc-file-label',
+      'Choose roster CSV',
+    );
+
+    const fileInput = document.createElement(
+      'input',
+    );
+
+    fileInput.type = 'file';
+    fileInput.accept = '.csv,text/csv';
+
+    fileLabel.append(fileInput);
+
+    const pasteLabel = makeElement(
+      'label',
+      'wgmc-field',
+      'Or paste CSV data',
+    );
+
+    const textarea = document.createElement(
+      'textarea',
+    );
+
+    textarea.rows = 7;
+    textarea.placeholder = 'Student ID,Period,StudentFirst,StudentNickname,StudentLast';
+
+    pasteLabel.append(textarea);
+
+    const status = makeElement(
+      'div',
+      'wgmc-status',
+    );
+
+    function saveImported(text) {
+      try {
+        const imported = importRosterCsv(
+          text,
+        );
+
+        const counts = rosterCounts(
+          imported,
+        );
+
+        const summary = CONFIG.periods.map(
+          (period) => (
+            `Period ${period}: ${counts[period]}`
+          ),
+        ).join('\n');
+
+        const warningText = imported
+          .warnings.length
+          ? `\n\nSkipped rows:\n${imported.warnings.slice(0, 10).join('\n')}`
+          : '';
+
+        const confirmed = window.confirm(
+          `Save ${imported.students.length} students?\n\n${summary}${warningText}`,
+        );
+
+        if (!confirmed) {
+          return;
+        }
+
+        saveValue(
+          CONFIG.storage.roster,
+          {
+            importedAt:
+              imported.importedAt,
+            students:
+              imported.students,
+          },
+        );
+
+        status.textContent = `Saved ${imported.students.length} students.`;
+
+        status.className = 'wgmc-status wgmc-success';
+
+        setTimeout(
+          showRosterManager,
+          450,
+        );
+      } catch (error) {
+        status.textContent =
+          error.message;
+
+        status.className =
+          'wgmc-status wgmc-error';
+      }
+    }
+
+    fileInput.addEventListener(
+      'change',
+      () => {
+        const file = fileInput.files?.[0];
+
+        if (!file) {
+          return;
+        }
+
+        const reader = new FileReader();
+
+        reader.onload = () => {
+          saveImported(
+            reader.result,
+          );
+        };
+
+        reader.onerror = () => {
+          status.textContent = 'The roster file could not be read.';
+
+          status.className =
+            'wgmc-status wgmc-error';
+        };
+
+        reader.readAsText(file);
+      },
+    );
+
+    const actions = makeElement(
+      'div',
+      'wgmc-actions',
+    );
+
+    actions.append(
+      button(
+        'Import pasted CSV',
+        'wgmc-primary',
+        () => saveImported(
+          textarea.value,
+        ),
+      ),
+      button(
+        'Export roster backup',
+        'wgmc-secondary',
+        () => {
+          const current = loadRoster();
+
+          if (!current.students.length) {
+            window.alert(
+              'No roster is saved.',
+            );
+
+            return;
+          }
+
+          const rows = [[
+            'Student ID',
+            'Period',
+            'StudentFirst',
+            'StudentNickname',
+            'StudentLast',
+          ]];
+
+          current.students.forEach(
+            (student) => {
+              rows.push([
+                student.studentId,
+                student.period,
+                student.firstName,
+                student.nickname,
+                student.lastName,
+              ]);
+            },
+          );
+
+          downloadCsv(
+            'Wayground Roster Backup.csv',
+            rows,
+          );
+        },
+      ),
+      button(
+        'Clear roster',
+        'wgmc-danger-outline',
+        () => {
+          const confirmed = window.confirm(
+            'Clear the saved roster and name aliases?',
+          );
+
+          if (!confirmed) {
+            return;
+          }
+
+          deleteValue(
+            CONFIG.storage.roster,
+          );
+
+          deleteValue(
+            CONFIG.storage.aliases,
+          );
+
+          showRosterManager();
+        },
+      ),
+    );
+
+    body.append(
+      instructions,
+      fileLabel,
+      pasteLabel,
+      status,
+      actions,
+    );
+
+    panel.append(body);
+  }
+
+  // ========================================================================
+  // 11. REPORT SELECTION AND COLLECTION UI
+  // ========================================================================
+
+  function showLauncher() {
+    const roster = loadRoster();
+    const selected = getSelectedReports();
+    const saved = loadSavedDashboard();
+
+    const {
+      panel,
+    } = createDialog(
+      'Multi-Class Reports',
+      rosterSummaryText(roster),
+    );
+
+    const body = makeElement(
+      'div',
+      'wgmc-body',
+    );
+
+    const callout = makeElement(
+      'div',
+      'wgmc-callout',
+    );
+
+    callout.textContent = `Select completed reports using the blue checkboxes added to each report, then build the dashboard. Currently selected: ${selected.length}.`;
+
+    const actions = makeElement(
+      'div',
+      'wgmc-launch-actions',
+    );
+
+    actions.append(
+      button(
+        'Build from selected reports',
+        'wgmc-primary wgmc-large',
+        beginSelectedReports,
+      ),
+      button(
+        'Manage rosters',
+        'wgmc-secondary wgmc-large',
+        showRosterManager,
+      ),
+    );
+
+    if (saved?.rawReports?.length) {
+      actions.append(
+        button(
+          'Open saved dashboard',
+          'wgmc-secondary wgmc-large',
+          () => {
+            const analysis = buildAnalysis(
+              saved.rawReports,
+              loadRoster(),
+              loadAliases(),
+              saved.failures || [],
+            );
+
+            saveDashboardAnalysis(
+              analysis,
+            );
+
+            showDashboard(analysis);
+          },
+        ),
+      );
+    }
+
+    body.append(
+      callout,
+      actions,
+    );
+
+    panel.append(body);
+  }
+
+  function beginSelectedReports() {
+    const roster = loadRoster();
+
+    if (!roster.students.length) {
+      window.alert(
+        'Import your roster first.',
+      );
+
+      showRosterManager();
+
+      return;
+    }
+
+    const reports = getSelectedReports();
+
+    if (!reports.length) {
+      window.alert(
+        'Check at least one report using the blue checkboxes on the My Reports page first.',
+      );
+
+      closeOverlay();
+
+      return;
+    }
+
+    showPeriodAssignment(reports);
+  }
+
+
+  function showPeriodAssignment(reports) {
+    const savedAssignments =
+      loadAssignments();
+
+    const {
+      panel,
+    } = createDialog(
+      'Assign Reports to Periods',
+      `${reports.length} selected report${reports.length === 1 ? '' : 's'}`,
+    );
+
+    const body = makeElement(
+      'div',
+      'wgmc-body',
+    );
+
+    const instructions = makeElement(
+      'div',
+      'wgmc-callout',
+    );
+
+    instructions.textContent = 'Choose a regular period for complete class reports. Choose Mixed periods for makeup or retake reports containing students from multiple periods.';
+
+    const tableWrap = makeElement(
+      'div',
+      'wgmc-table-wrap',
+    );
+
+    const table = document.createElement(
+      'table',
+    );
+
+    table.innerHTML = '<thead><tr><th>Report</th><th>Date</th><th>Participants</th><th>Period or report type</th></tr></thead>';
+
+    const tbody = document.createElement(
+      'tbody',
+    );
+
+    reports.forEach((report) => {
+      const row = document.createElement(
+        'tr',
+      );
+
+      row.dataset.reportId =
+        report.reportId;
+
+      const select = document.createElement(
+        'select',
+      );
+
+      select.add(
+        new Option(
+          'Choose…',
+          '',
+        ),
+      );
+
+      CONFIG.periods.forEach(
+        (period) => {
+          select.add(
+            new Option(
+              `Period ${period}`,
+              period,
+            ),
+          );
+        },
+      );
+
+      select.add(
+        new Option(
+          'Mixed periods — makeup/retakes',
+          CONFIG.mixedPeriod,
+        ),
+      );
+
+      const savedValue =
+        savedAssignments[
+          report.reportId
+        ];
+
+      const detectedPeriod =
+        detectPeriod(report.title);
+
+      if (
+        CONFIG.periods.includes(savedValue)
+        || savedValue
+          === CONFIG.mixedPeriod
+      ) {
+        select.value = savedValue;
+      } else {
+        select.value = detectedPeriod;
+      }
+
+      const reportCell =
+        document.createElement('td');
+
+      reportCell.append(
+        makeElement(
+          'strong',
+          '',
+          report.title,
+        ),
+        makeElement(
+          'small',
+          '',
+          report.gameCode
+            ? `Code ${report.gameCode}`
+            : report.reportId,
+        ),
+      );
+
+      const periodCell =
+        document.createElement('td');
+
+      periodCell.append(select);
+
+      row.append(
+        reportCell,
+        makeElement(
+          'td',
+          '',
+          report.date || '—',
+        ),
+        makeElement(
+          'td',
+          'wgmc-number',
+          String(
+            report.participantsShown
+            || '—',
+          ),
+        ),
+        periodCell,
+      );
+
+      tbody.append(row);
+    });
+
+    table.append(tbody);
+    tableWrap.append(table);
+
+    const status = makeElement(
+      'div',
+      'wgmc-status',
+    );
+
+    const actions = makeElement(
+      'div',
+      'wgmc-actions',
+    );
+
+    actions.append(
+      button(
+        'Collect reports',
+        'wgmc-primary',
+        async () => {
+          const assignments = {
+            ...savedAssignments,
+          };
+
+          let valid = true;
+
+          reports.forEach((report) => {
+            const row = tbody.querySelector(
+              `tr[data-report-id="${CSS.escape(report.reportId)}"]`,
+            );
+
+            const value = row
+              ?.querySelector('select')
+              ?.value;
+
+            const validAssignment = (
+              CONFIG.periods.includes(value)
+              || value
+                === CONFIG.mixedPeriod
+            );
+
+            if (!validAssignment) {
+              valid = false;
+            }
+
+            report.period = value;
+
+            assignments[
+              report.reportId
+            ] = value;
+          });
+
+          if (!valid) {
+            status.textContent = 'Choose a period or Mixed periods for every selected report.';
+
+            status.className =
+              'wgmc-status wgmc-error';
+
+            return;
+          }
+
+          saveValue(
+            CONFIG.storage.assignments,
+            assignments,
+          );
+
+          await collectReports(reports);
+        },
+      ),
+      button(
+        'Cancel',
+        'wgmc-secondary',
+        showLauncher,
+      ),
+    );
+
+    body.append(
+      instructions,
+      tableWrap,
+      status,
+      actions,
+    );
+
+    panel.append(body);
+  }
+
+
+
+  async function collectReports(reports) {
+    const {
+      panel,
+    } = createDialog(
+      'Collecting Reports',
+      'Keep this Wayground tab open until collection finishes.',
+    );
+
+    const body = makeElement(
+      'div',
+      'wgmc-body',
+    );
+
+    const progress = makeElement(
+      'div',
+      'wgmc-progress',
+    );
+
+    const bar = makeElement(
+      'div',
+      'wgmc-progress-bar',
+    );
+
+    const fill = makeElement(
+      'div',
+      'wgmc-progress-fill',
+    );
+
+    bar.append(fill);
+
+    const message = makeElement(
+      'p',
+      '',
+      'Starting…',
+    );
+
+    progress.append(
+      bar,
+      message,
+    );
+
+    body.append(progress);
+    panel.append(body);
+
+    const rawReports = [];
+    const failures = [];
+
+    for (
+      let index = 0;
+      index < reports.length;
+      index += 1
+    ) {
+      const report = reports[index];
+
+      message.textContent = `Collecting ${index + 1} of ${reports.length}: ${report.title}`;
+
+      fill.style.width = `${(index / reports.length) * 100}%`;
+
+      try {
+        rawReports.push(
+          await fetchReport(report),
+        );
+      } catch (error) {
+        failures.push({
+          reportId: report.reportId,
+          title: report.title,
+          period: report.period,
+          error: clean(error.message)
+            || 'Unknown collection error',
+        });
+      }
+
+      if (
+        index < reports.length - 1
+      ) {
+        await delay(200);
+      }
+    }
+
+    fill.style.width = '100%';
+
+    if (!rawReports.length) {
+      message.textContent =
+        'No reports could be collected.';
+
+      body.append(
+        button(
+          'Return',
+          'wgmc-secondary',
+          showLauncher,
+        ),
+      );
+
+      return;
+    }
+
+    const saved = {
+      generatedAt: new Date()
+        .toISOString(),
+      rawReports,
+      failures,
+    };
+
+    saveValue(
+      CONFIG.storage.dashboard,
+      saved,
+    );
+
+    const analysis = buildAnalysis(
+      rawReports,
+      loadRoster(),
+      loadAliases(),
+      failures,
+    );
+
+    saveDashboardAnalysis(analysis);
+    showDashboard(analysis);
+  }
+
+  function saveDashboardAnalysis(analysis) {
+    saveValue(
+      CONFIG.storage.dashboard,
+      {
+        generatedAt:
+          analysis.generatedAt,
+        rawReports:
+          analysis.rawReports,
+        failures:
+          analysis.failures,
+        selectedReportIds:
+          analysis.rawReports.map(
+            (report) => report.reportId,
+          ),
+      },
+    );
+  }
+
+  // ========================================================================
+  // 12. DASHBOARD UI
+  // ========================================================================
+
+    function dashboardStudents(analysis) {
+    return analysis.students.filter(
+      (student) => {
+        const periodMatches = (
+          state.period === 'all'
+          || student.rosterStudent.period
+            === state.period
+        );
+
+        const statusMatches = (
+          state.statusFilter === 'all'
+          || student.status
+            === state.statusFilter
+        );
+
+        const haystack = normalizeName(
+          [
+            student.rosterStudent
+              .officialName,
+            student.rosterStudent
+              .nicknameName,
+            student.rosterStudent
+              .studentId,
+            ...student.participantNames,
+          ].join(' '),
+        );
+
+        const searchMatches = (
+          !state.search
+          || haystack.includes(
+            normalizeName(state.search),
+          )
+        );
+
+        return periodMatches
+          && statusMatches
+          && searchMatches;
+      },
+    );
+  }
+
+
+function recalculatePossiblePoints(
+  analysis,
+  manualOverride,
+) {
+  analysis.rawReports.forEach(
+    (report) => {
+      report.players.forEach(
+        (player) => {
+          player.attempts.forEach(
+            (attempt) => {
+              const detectedPossible = asNumber(
+                attempt.detectedPossible,
+                asNumber(
+                  attempt.possible,
+                  0,
+                ),
+              );
+
+              attempt.detectedPossible =
+                detectedPossible;
+
+              attempt.possible =
+                manualOverride > 0
+                  ? manualOverride
+                  : detectedPossible;
+
+              attempt.percent =
+                attempt.possible > 0
+                  ? round(
+                    (
+                      attempt.points
+                      / attempt.possible
+                    ) * 100,
+                    1,
+                  )
+                  : 0;
+            },
+          );
+        },
+      );
+    },
+  );
+
+  const refreshed = buildAnalysis(
+    analysis.rawReports,
+    loadRoster(),
+    loadAliases(),
+    analysis.failures,
+  );
+
+  saveDashboardAnalysis(refreshed);
+
+  showDashboard(
+    refreshed,
+    state.activeTab,
+  );
+}
+
+function changePossiblePoints(analysis) {
+  const currentOverride = asNumber(
+    loadValue(
+      CONFIG.storage.possibleOverride,
+      0,
+    ),
+    0,
+  );
+
+  const answer = window.prompt(
+    [
+      'Enter the possible-points total.',
+      '',
+      'Example: enter 25 to calculate every score out of 25.',
+      'Leave blank to return to Wayground’s detected total.',
+    ].join('\n'),
+    currentOverride > 0
+      ? String(currentOverride)
+      : '',
+  );
+
+  if (answer === null) {
+    return;
+  }
+
+  const trimmed = answer.trim();
+
+  if (!trimmed) {
+    deleteValue(
+      CONFIG.storage.possibleOverride,
+    );
+
+    recalculatePossiblePoints(
+      analysis,
+      0,
+    );
+
+    return;
+  }
+
+  const manualOverride = Number(trimmed);
+
+  if (
+    !Number.isFinite(manualOverride)
+    || manualOverride <= 0
+  ) {
+    window.alert(
+      'Enter a number greater than zero, or leave it blank to use Wayground’s total.',
+    );
+
+    return;
+  }
+
+  saveValue(
+    CONFIG.storage.possibleOverride,
+    manualOverride,
+  );
+
+  recalculatePossiblePoints(
+    analysis,
+    manualOverride,
+  );
+}
+
+
+
+
+  function addDashboardControls(
+    container,
+    analysis,
+    rerender,
+  ) {
+    const periodLabel = makeElement(
+      'label',
+      'wgmc-field-inline',
+      'Period',
+    );
+
+    const periodSelect = document.createElement(
+      'select',
+    );
+
+    periodSelect.add(
+      new Option(
+        'All periods',
+        'all',
+      ),
+    );
+
+    CONFIG.periods.forEach(
+      (period) => {
+        periodSelect.add(
+          new Option(
+            `Period ${period}`,
+            period,
+          ),
+        );
+      },
+    );
+
+    periodSelect.value = state.period;
+
+    periodSelect.addEventListener(
+      'change',
+      () => {
+        state.period = periodSelect.value;
+        rerender();
+      },
+    );
+
+    periodLabel.append(periodSelect);
+
+    const searchLabel = makeElement(
+      'label',
+      'wgmc-field-inline',
+      'Student or ID',
+    );
+
+    const search = document.createElement(
+      'input',
+    );
+
+    search.type = 'search';
+    search.placeholder = 'Search name or ID';
+    search.value = state.search;
+
+    search.addEventListener(
+      'input',
+      debounce(() => {
+        state.search = search.value;
+        rerender();
+      }),
+    );
+
+    searchLabel.append(search);
+
+    const statusLabel = makeElement(
+      'label',
+      'wgmc-field-inline',
+      'Status',
+    );
+
+    const statusSelect = document.createElement(
+      'select',
+    );
+
+    statusSelect.add(
+      new Option(
+        'All statuses',
+        'all',
+      ),
+    );
+
+    statusSelect.add(
+      new Option(
+        'Attempted',
+        'Attempted',
+      ),
+    );
+
+    statusSelect.add(
+      new Option(
+        'Not started',
+        'Not started',
+      ),
+    );
+
+    statusSelect.add(
+      new Option(
+        'Missing from report',
+        'Missing from report',
+      ),
+    );
+
+    statusSelect.value =
+      state.statusFilter;
+
+    statusSelect.addEventListener(
+      'change',
+      () => {
+        state.statusFilter =
+          statusSelect.value;
+
+        rerender();
+      },
+    );
+
+    statusLabel.append(statusSelect);
+
+    const sortLabel = makeElement(
+      'label',
+      'wgmc-field-inline',
+      'Sort by',
+    );
+
+    const sortSelect = document.createElement(
+      'select',
+    );
+
+    sortSelect.add(
+      new Option(
+        'Student',
+        'student',
+      ),
+    );
+
+    sortSelect.add(
+      new Option(
+        'Period',
+        'period',
+      ),
+    );
+
+    sortSelect.add(
+      new Option(
+        'Student ID',
+        'studentId',
+      ),
+    );
+
+    sortSelect.add(
+      new Option(
+        'Status',
+        'status',
+      ),
+    );
+
+    sortSelect.add(
+      new Option(
+        'Best score',
+        'bestScore',
+      ),
+    );
+
+    sortSelect.add(
+      new Option(
+        'Points',
+        'points',
+      ),
+    );
+
+    sortSelect.add(
+      new Option(
+        'Attempts',
+        'attempts',
+      ),
+    );
+
+    sortSelect.add(
+      new Option(
+        'Correct',
+        'correct',
+      ),
+    );
+
+    sortSelect.add(
+      new Option(
+        'Partial',
+        'partial',
+      ),
+    );
+
+    sortSelect.add(
+      new Option(
+        'Incorrect',
+        'incorrect',
+      ),
+    );
+
+    sortSelect.add(
+      new Option(
+        'Unanswered',
+        'unanswered',
+      ),
+    );
+
+    sortSelect.value = state.sortField;
+
+    sortSelect.addEventListener(
+      'change',
+      () => {
+        state.sortField =
+          sortSelect.value;
+
+        rerender();
+      },
+    );
+
+    sortLabel.append(sortSelect);
+
+    const directionLabel = makeElement(
+      'label',
+      'wgmc-field-inline',
+      'Direction',
+    );
+
+    const directionSelect =
+      document.createElement('select');
+
+    directionSelect.add(
+      new Option(
+        'Ascending',
+        'asc',
+      ),
+    );
+
+    directionSelect.add(
+      new Option(
+        'Descending',
+        'desc',
+      ),
+    );
+
+    directionSelect.value =
+      state.sortDirection;
+
+    directionSelect.addEventListener(
+      'change',
+      () => {
+        state.sortDirection =
+          directionSelect.value;
+
+        rerender();
+      },
+    );
+
+    directionLabel.append(
+      directionSelect,
+    );
+
+    const thresholdLabel = makeElement(
+      'label',
+      'wgmc-field-inline',
+      'Below',
+    );
+
+    const threshold =
+      document.createElement('select');
+
+    [
+      50,
+      60,
+      70,
+      75,
+      80,
+      85,
+    ].forEach((value) => {
+      threshold.add(
+        new Option(
+          `${value}%`,
+          String(value),
+        ),
+      );
+    });
+
+    threshold.value = String(
+      state.threshold,
+    );
+
+    threshold.addEventListener(
+      'change',
+      () => {
+        state.threshold = Number(
+          threshold.value,
+        );
+
+        rerender();
+      },
+    );
+
+    thresholdLabel.append(threshold);
+
+    container.append(
+      periodLabel,
+      searchLabel,
+      statusLabel,
+      sortLabel,
+      directionLabel,
+      thresholdLabel,
+    );
+  }
+
+
+
+
+
+  function statusBadge(status) {
+    const className = (
+      status === 'Attempted'
+        ? 'wgmc-badge-green'
+        : status === 'Not started'
+          ? 'wgmc-badge-amber'
+          : 'wgmc-badge-red'
+    );
+
+    return makeElement(
+      'span',
+      `wgmc-badge ${className}`,
+      status,
+    );
+  }
+
+  function createTable(headers) {
+    const wrap = makeElement(
+      'div',
+      'wgmc-table-wrap wgmc-dashboard-table',
+    );
+
+    const table = document.createElement(
+      'table',
+    );
+
+    const head = document.createElement(
+      'thead',
+    );
+
+    const row = document.createElement(
+      'tr',
+    );
+
+    headers.forEach((header) => {
+      row.append(
+        makeElement(
+          'th',
+          '',
+          header,
+        ),
+      );
+    });
+
+    head.append(row);
+
+    const body = document.createElement(
+      'tbody',
+    );
+
+    table.append(
+      head,
+      body,
+    );
+
+    wrap.append(table);
+
+    return {
+      wrap,
+      body,
+    };
+  }
+
+  function renderNeedsTab(
+    content,
+    analysis,
+  ) {
+    const students = dashboardStudents(
+      analysis,
+    )
+      .filter(
+        (student) => student.needsToTake,
+      )
+      .sort(
+        (a, b) => (
+          a.rosterStudent.period.localeCompare(
+            b.rosterStudent.period,
+          )
+          || a.rosterStudent.officialName.localeCompare(
+            b.rosterStudent.officialName,
+          )
+        ),
+      );
+
+    const toolbar = makeElement(
+      'div',
+      'wgmc-tab-toolbar',
+    );
+
+    toolbar.append(
+      makeElement(
+        'strong',
+        '',
+        `${students.length} student${students.length === 1 ? '' : 's'} still need to take it`,
+      ),
+      button(
+        'Copy list',
+        'wgmc-secondary',
+        (event) => {
+          const lines = CONFIG.periods.flatMap(
+            (period) => {
+              const names = students.filter(
+                (student) => (
+                  student.rosterStudent.period
+                    === period
+                ),
+              );
+
+              return names.length
+                ? [
+                  `Period ${period}`,
+                  ...names.map(
+                    (student) => (
+                      `${student.rosterStudent.officialName} — ${student.status}`
+                    ),
+                  ),
+                  '',
+                ]
+                : [];
+            },
+          );
+
+          copyText(
+            lines.join('\n').trim(),
+            event.currentTarget,
+          );
+        },
+      ),
+    );
+
+    const {
+      wrap,
+      body,
+    } = createTable([
+      'Period',
+      'Student',
+      'Student ID',
+      'Status',
+    ]);
+
+    students.forEach((student) => {
+      const row = document.createElement(
+        'tr',
+      );
+
+      const statusCell = document.createElement(
+        'td',
+      );
+
+      statusCell.append(
+        statusBadge(student.status),
+      );
+
+      row.append(
+        makeElement(
+          'td',
+          'wgmc-number',
+          student.rosterStudent.period,
+        ),
+        makeElement(
+          'td',
+          'wgmc-student-name',
+          student.rosterStudent.officialName,
+        ),
+        makeElement(
+          'td',
+          'wgmc-number',
+          student.rosterStudent.studentId,
+        ),
+        statusCell,
+      );
+
+      body.append(row);
+    });
+
+    content.append(
+      toolbar,
+      wrap,
+    );
+  }
+
+  function renderSummaryTab(
+    content,
+    analysis,
+  ) {
+    const {
+      wrap,
+      body,
+    } = createTable([
+      'Period',
+      'Roster',
+      'Attempted',
+      'Not started',
+      'Missing',
+      'Completion',
+      'Average',
+    ]);
+
+    CONFIG.periods.forEach(
+      (period) => {
+        const summary = periodSummary(
+          analysis,
+          period,
+        );
+
+        const row = document.createElement(
+          'tr',
+        );
+
+        row.append(
+          makeElement(
+            'td',
+            'wgmc-number',
+            period,
+          ),
+          makeElement(
+            'td',
+            'wgmc-number',
+            String(summary.roster),
+          ),
+          makeElement(
+            'td',
+            'wgmc-good wgmc-number',
+            String(summary.attempted),
+          ),
+          makeElement(
+            'td',
+            'wgmc-warn wgmc-number',
+            String(summary.notStarted),
+          ),
+          makeElement(
+            'td',
+            'wgmc-bad wgmc-number',
+            String(summary.missing),
+          ),
+          makeElement(
+            'td',
+            'wgmc-number',
+            formatPercent(
+              summary.completion,
+            ),
+          ),
+          makeElement(
+            'td',
+            'wgmc-number',
+            summary.attempted
+              ? formatPercent(
+                summary.average,
+              )
+              : '—',
+          ),
+        );
+
+        body.append(row);
+      },
+    );
+
+    content.append(wrap);
+  }
+
+    function renderAllTab(
+    content,
+    analysis,
+    belowOnly = false,
+  ) {
+    let students = dashboardStudents(
+      analysis,
+    );
+
+    if (belowOnly) {
+      students = students.filter(
+        (student) => (
+          student.status === 'Attempted'
+          && student.bestAttempt.percent
+            < state.threshold
+        ),
+      );
+    }
+
+      const statusOrder = {
+      Attempted: 1,
+      'Not started': 2,
+      'Missing from report': 3,
+    };
+
+    const performanceSortFields =
+      new Set([
+        'bestScore',
+        'points',
+        'attempts',
+        'correct',
+        'partial',
+        'incorrect',
+        'unanswered',
+      ]);
+
+    const direction = (
+      state.sortDirection === 'desc'
+        ? -1
+        : 1
+    );
+
+    students.sort(
+      (left, right) => {
+        const leftBest =
+          left.bestAttempt;
+
+        const rightBest =
+          right.bestAttempt;
+
+        /*
+         * For performance-based sorting, students
+         * without an attempt always remain at the
+         * bottom regardless of sort direction.
+         */
+        if (
+          performanceSortFields.has(
+            state.sortField,
+          )
+          && Boolean(leftBest)
+            !== Boolean(rightBest)
+        ) {
+          return leftBest
+            ? -1
+            : 1;
+        }
+
+        let comparison = 0;
+
+        if (state.sortField === 'student') {
+          comparison = left.rosterStudent
+            .officialName
+            .localeCompare(
+              right.rosterStudent
+                .officialName,
+              undefined,
+              {
+                numeric: true,
+                sensitivity: 'base',
+              },
+            );
+        }
+
+        if (state.sortField === 'period') {
+          comparison = left.rosterStudent
+            .period
+            .localeCompare(
+              right.rosterStudent.period,
+              undefined,
+              {
+                numeric: true,
+              },
+            );
+        }
+
+        if (
+          state.sortField === 'studentId'
+        ) {
+          comparison = left.rosterStudent
+            .studentId
+            .localeCompare(
+              right.rosterStudent.studentId,
+              undefined,
+              {
+                numeric: true,
+              },
+            );
+        }
+
+        if (state.sortField === 'status') {
+          comparison = (
+            statusOrder[left.status] || 99
+          ) - (
+            statusOrder[right.status] || 99
+          );
+        }
+
+        if (
+          state.sortField === 'bestScore'
+        ) {
+          comparison = (
+            leftBest?.percent ?? 0
+          ) - (
+            rightBest?.percent ?? 0
+          );
+        }
+
+        if (state.sortField === 'points') {
+          comparison = (
+            leftBest?.points ?? 0
+          ) - (
+            rightBest?.points ?? 0
+          );
+        }
+
+        if (
+          state.sortField === 'attempts'
+        ) {
+          comparison = (
+            left.attemptCount
+            - right.attemptCount
+          );
+        }
+
+        if (state.sortField === 'correct') {
+          comparison = (
+            leftBest?.correct ?? 0
+          ) - (
+            rightBest?.correct ?? 0
+          );
+        }
+
+        if (state.sortField === 'partial') {
+          comparison = (
+            leftBest?.partial ?? 0
+          ) - (
+            rightBest?.partial ?? 0
+          );
+        }
+
+        if (
+          state.sortField === 'incorrect'
+        ) {
+          comparison = (
+            leftBest?.incorrect ?? 0
+          ) - (
+            rightBest?.incorrect ?? 0
+          );
+        }
+
+        if (
+          state.sortField === 'unanswered'
+        ) {
+          comparison = (
+            leftBest?.unattempted ?? 0
+          ) - (
+            rightBest?.unattempted ?? 0
+          );
+        }
+
+        if (comparison !== 0) {
+          return comparison * direction;
+        }
+
+        return left.rosterStudent
+          .officialName
+          .localeCompare(
+            right.rosterStudent
+              .officialName,
+            undefined,
+            {
+              numeric: true,
+              sensitivity: 'base',
+            },
+          );
+      },
+    );
+
+
+
+
+    if (!belowOnly) {
+      const toolbar = makeElement(
+        'div',
+        'wgmc-tab-toolbar',
+      );
+
+      toolbar.append(
+        makeElement(
+          'strong',
+          '',
+          `${students.length} student${students.length === 1 ? '' : 's'} displayed`,
+        ),
+        button(
+          'Copy Names + Points',
+          'wgmc-secondary',
+          (event) => {
+            const lines = students.map(
+              (student) => {
+                const points = (
+                  student.bestAttempt
+                    ?.points
+                  ?? ''
+                );
+
+                return `${student.rosterStudent.officialName}\t${points}`;
+              },
+            );
+
+            copyText(
+              lines.join('\n'),
+              event.currentTarget,
+            );
+          },
+        ),
+      );
+
+      content.append(toolbar);
+    }
+
+    const {
+      wrap,
+      body,
+    } = createTable([
+      'Period',
+      'Student',
+      'Student ID',
+      'Status',
+      'Best score',
+      'Points',
+      'Attempts',
+      'Correct',
+      'Partial',
+      'Incorrect',
+      'Unanswered',
+      'Wayground name',
+    ]);
+
+    students.forEach((student) => {
+      const best = student.bestAttempt;
+
+      const row = document.createElement(
+        'tr',
+      );
+
+      const statusCell =
+        document.createElement('td');
+
+      statusCell.append(
+        statusBadge(student.status),
+      );
+
+      row.append(
+        makeElement(
+          'td',
+          'wgmc-number',
+          student.rosterStudent.period,
+        ),
+        makeElement(
+          'td',
+          'wgmc-student-name',
+          student.rosterStudent
+            .officialName,
+        ),
+        makeElement(
+          'td',
+          'wgmc-number',
+          student.rosterStudent
+            .studentId,
+        ),
+        statusCell,
+        makeElement(
+          'td',
+          'wgmc-number',
+          best
+            ? formatPercent(best.percent)
+            : '—',
+        ),
+        makeElement(
+          'td',
+          'wgmc-number',
+          best
+            ? `${best.points}/${best.possible}`
+            : '—',
+        ),
+        makeElement(
+          'td',
+          'wgmc-number',
+          String(student.attemptCount),
+        ),
+        makeElement(
+          'td',
+          'wgmc-good wgmc-number',
+          best
+            ? String(best.correct)
+            : '—',
+        ),
+        makeElement(
+          'td',
+          'wgmc-warn wgmc-number',
+          best
+            ? String(best.partial)
+            : '—',
+        ),
+        makeElement(
+          'td',
+          'wgmc-bad wgmc-number',
+          best
+            ? String(best.incorrect)
+            : '—',
+        ),
+        makeElement(
+          'td',
+          'wgmc-muted wgmc-number',
+          best
+            ? String(best.unattempted)
+            : '—',
+        ),
+        makeElement(
+          'td',
+          'wgmc-small',
+          student.participantNames
+            .join('; ')
+            || '—',
+        ),
+      );
+
+      body.append(row);
+    });
+
+    content.append(wrap);
+  }
+
+
+
+
+
+
+
+
+  function saveAliasAndRefresh(
+    analysis,
+    unresolved,
+    studentId,
+  ) {
+    if (!studentId) {
+      return;
+    }
+
+    const aliases = loadAliases();
+
+    aliases[
+      aliasKey(
+        unresolved.period,
+        unresolved.waygroundName,
+      )
+    ] = studentId;
+
+    saveValue(
+      CONFIG.storage.aliases,
+      aliases,
+    );
+
+    const refreshed = buildAnalysis(
+      analysis.rawReports,
+      loadRoster(),
+      aliases,
+      analysis.failures,
+    );
+
+    saveDashboardAnalysis(refreshed);
+
+    showDashboard(
+      refreshed,
+      'review',
+    );
+  }
+
+    function renderReviewTab(
+    content,
+    analysis,
+  ) {
+    if (
+      !analysis.unresolved.length
+      && !analysis.failures.length
+    ) {
+      content.append(
+        makeElement(
+          'div',
+          'wgmc-empty',
+          'No unresolved names or failed reports.',
+        ),
+      );
+
+      return;
+    }
+
+    analysis.failures.forEach(
+      (failure) => {
+        const isMixedReport = (
+          failure.period
+          === CONFIG.mixedPeriod
+        );
+
+        const assignmentLabel =
+          isMixedReport
+            ? 'Mixed report'
+            : `Period ${failure.period}`;
+
+        const item = makeElement(
+          'div',
+          'wgmc-review-item wgmc-review-error',
+        );
+
+        item.append(
+          makeElement(
+            'strong',
+            '',
+            `${assignmentLabel}: ${failure.title}`,
+          ),
+          makeElement(
+            'span',
+            '',
+            failure.error,
+          ),
+        );
+
+        content.append(item);
+      },
+    );
+
+    const roster = loadRoster();
+
+    analysis.unresolved.forEach(
+      (unresolved) => {
+        const isMixedReport = (
+          unresolved.period
+          === CONFIG.mixedPeriod
+          || unresolved.isMixedReport
+        );
+
+        const assignmentLabel =
+          isMixedReport
+            ? 'Mixed makeup/retake report'
+            : `Period ${unresolved.period}`;
+
+        const item = makeElement(
+          'div',
+          'wgmc-review-item',
+        );
+
+        const details = makeElement('div');
+
+        details.append(
+          makeElement(
+            'strong',
+            '',
+            unresolved.waygroundName,
+          ),
+          makeElement(
+            'span',
+            '',
+            `${assignmentLabel} · ${unresolved.hasStarted ? 'Has attempt' : 'Not started'} · ${unresolved.reportTitles.join('; ')}`,
+          ),
+        );
+
+        const controls = makeElement(
+          'div',
+          'wgmc-review-controls',
+        );
+
+        const select = document.createElement(
+          'select',
+        );
+
+        select.add(
+          new Option(
+            'Choose roster student…',
+            '',
+          ),
+        );
+
+        const eligibleStudents =
+          isMixedReport
+            ? roster.students
+            : roster.students.filter(
+              (student) => (
+                student.period
+                === unresolved.period
+              ),
+            );
+
+        eligibleStudents
+          .sort(
+            (left, right) => (
+              left.period.localeCompare(
+                right.period,
+                undefined,
+                {
+                  numeric: true,
+                },
+              )
+              || left.officialName.localeCompare(
+                right.officialName,
+                undefined,
+                {
+                  sensitivity: 'base',
+                },
+              )
+            ),
+          )
+          .forEach((student) => {
+            const optionLabel =
+              isMixedReport
+                ? `P${student.period} — ${student.officialName}`
+                : student.officialName;
+
+            select.add(
+              new Option(
+                optionLabel,
+                student.studentId,
+              ),
+            );
+          });
+
+        if (unresolved.suggestions[0]) {
+          select.value = unresolved
+            .suggestions[0]
+            .studentId;
+        }
+
+        controls.append(
+          select,
+          button(
+            'Save match',
+            'wgmc-primary',
+            () => saveAliasAndRefresh(
+              analysis,
+              unresolved,
+              select.value,
+            ),
+          ),
+        );
+
+        item.append(
+          details,
+          controls,
+        );
+
+        content.append(item);
+      },
+    );
+  }
+
+
+
+
+
+  function exportAnalysis(analysis) {
+    const rows = [[
+      'Period',
+      'Student ID',
+      'Official name',
+      'Nickname',
+      'Wayground name',
+      'Status',
+      'Best percent',
+      'Points earned',
+      'Possible points',
+      'Attempts',
+      'Correct',
+      'Partial',
+      'Incorrect',
+      'Unanswered',
+      'Best report',
+    ]];
+
+    analysis.students.forEach(
+      (student) => {
+        const best = student.bestAttempt;
+
+        rows.push([
+          student.rosterStudent.period,
+          student.rosterStudent.studentId,
+          student.rosterStudent.officialName,
+          student.rosterStudent.nickname,
+          student.participantNames.join('; '),
+          student.status,
+          best?.percent ?? '',
+          best?.points ?? '',
+          best?.possible ?? '',
+          student.attemptCount,
+          best?.correct ?? '',
+          best?.partial ?? '',
+          best?.incorrect ?? '',
+          best?.unattempted ?? '',
+          best?.reportTitle ?? '',
+        ]);
+      },
+    );
+
+    downloadCsv(
+      `${sanitizeFilename(analysis.rawReports[0]?.quizName || 'Wayground')} - Multi-Class Report.csv`,
+      rows,
+    );
+  }
+
+    function showDashboard(
+    analysis,
+    requestedTab = state.activeTab,
+  ) {
+    state.activeTab = requestedTab;
+
+    const {
+      panel,
+    } = createDialog(
+      'Multi-Class Wayground Dashboard',
+      `Updated ${new Date(analysis.generatedAt).toLocaleString()}`,
+      true,
+    );
+
+    const metrics = makeElement(
+      'div',
+      'wgmc-metrics',
+    );
+
+    const controls = makeElement(
+      'div',
+      'wgmc-controls',
+    );
+
+    const content = makeElement(
+      'div',
+      'wgmc-tab-content',
+    );
+
+    const tabs = makeElement(
+      'div',
+      'wgmc-tabs',
+    );
+
+    const tabDefinitions = [
+      [
+        'needs',
+        'Needs to Take',
+      ],
+      [
+        'summary',
+        'Period Summary',
+      ],
+      [
+        'all',
+        'All Students',
+      ],
+      [
+        'below',
+        'Below Threshold',
+      ],
+
+      ['questions', 'Question Analysis'],
+
+      [
+        'review',
+        'Needs Review',
+      ],
+    ];
+
+    function currentReviewAnalysis() {
+      if (state.period === 'all') {
+        return analysis;
+      }
+
+      return {
+        ...analysis,
+        unresolved:
+          analysis.unresolved.filter(
+            (item) => (
+              item.period === state.period
+            ),
+          ),
+        failures:
+          analysis.failures.filter(
+            (failure) => (
+              failure.period
+              === state.period
+            ),
+          ),
+      };
+    }
+
+     function renderMetrics() {
+      const summary = overallSummary(
+        analysis,
+        state.period,
+        state.threshold,
+      );
+
+      metrics.replaceChildren(
+        metric(
+          'Roster students',
+          String(summary.roster),
+        ),
+        metric(
+          'Attempted',
+          String(summary.attempted),
+          'wgmc-tone-green',
+        ),
+        metric(
+          'Needs to take',
+          String(summary.needs),
+          summary.needs
+            ? 'wgmc-tone-red'
+            : '',
+        ),
+        metric(
+          'Completion',
+          formatPercent(
+            summary.completion,
+          ),
+        ),
+        metric(
+          'Attempted average',
+          summary.attempted
+            ? formatPercent(
+              summary.average,
+            )
+            : '—',
+        ),
+        metric(
+          `Below ${summary.threshold}% (attempted)`,
+          `${summary.belowThreshold} · ${formatPercent(summary.belowThresholdPercent)}`,
+          summary.belowThreshold
+            ? 'wgmc-tone-amber'
+            : '',
+        ),
+        metric(
+          'Needs review',
+          String(summary.review),
+          summary.review
+            ? 'wgmc-tone-amber'
+            : '',
+        ),
+      );
+
+      const reviewTab = tabs.querySelector(
+        '[data-tab="review"]',
+      );
+
+      if (reviewTab) {
+        reviewTab.textContent =
+          `Needs Review (${summary.review})`;
+      }
+    }
+
+    function rerender() {
+      renderMetrics();
+      content.replaceChildren();
+
+      [
+        ...tabs.querySelectorAll(
+          'button',
+        ),
+      ].forEach((tab) => {
+        tab.classList.toggle(
+          'active',
+          tab.dataset.tab
+          === state.activeTab,
+        );
+      });
+
+
+
+  function questionReportPeriods(report) {
+    const source =
+      report.periods
+      ?? report.assignedPeriods
+      ?? report.selectedPeriods
+      ?? report.period;
+
+    const values = Array.isArray(source)
+      ? source
+      : clean(source).split(/[,/\s]+/);
+
+    return unique(
+      values
+        .map((value) => clean(value))
+        .filter((value) => CONFIG.periods.includes(value)),
+    );
+  }
+
+  function buildQuestionAnalysis(analysis) {
+    const reportsWithQuestions = analysis.rawReports.filter(
+      (report) => Array.isArray(report.questions),
+    );
+
+    const missingReports = analysis.rawReports.filter(
+      (report) => !Array.isArray(report.questions),
+    );
+
+    let excludedMixedReports = [];
+    let includedReports = reportsWithQuestions;
+
+    if (state.period !== 'all') {
+      excludedMixedReports = reportsWithQuestions.filter(
+        (report) => {
+          const periods = questionReportPeriods(report);
+
+          return (
+            periods.length > 1
+            && periods.includes(state.period)
+          );
+        },
+      );
+
+      includedReports = reportsWithQuestions.filter(
+        (report) => {
+          const periods = questionReportPeriods(report);
+
+          return (
+            periods.length === 1
+            && periods[0] === state.period
+          );
+        },
+      );
+    }
+
+    const combined = new Map();
+
+    includedReports.forEach((report) => {
+      report.questions.forEach((question) => {
+        if (!question.questionId) return;
+
+        if (!combined.has(question.questionId)) {
+          combined.set(question.questionId, {
+            ...question,
+            totalPossible: 0,
+            correct: 0,
+            partial: 0,
+            incorrect: 0,
+            unanswered: 0,
+            options: question.options.map((option) => ({
+              ...option,
+              count: 0,
+            })),
+          });
+        }
+
+        const target = combined.get(question.questionId);
+
+        target.questionNumber = Math.min(
+          target.questionNumber,
+          question.questionNumber,
+        );
+
+        target.totalPossible += asNumber(
+          question.totalPossible,
+          0,
+        );
+        target.correct += asNumber(question.correct, 0);
+        target.partial += asNumber(question.partial, 0);
+        target.incorrect += asNumber(question.incorrect, 0);
+        target.unanswered += asNumber(
+          question.unanswered,
+          0,
+        );
+
+        question.options.forEach(
+          (option, optionIndex) => {
+            const targetOption =
+              target.options.find(
+                (item) => item.id === option.id,
+              )
+              || target.options[optionIndex];
+
+            if (targetOption) {
+              targetOption.count += asNumber(
+                option.count,
+                0,
+              );
+            }
+          },
+        );
+      });
+    });
+
+    const questions = [...combined.values()]
+      .map((question) => {
+        const answered =
+          question.correct
+          + question.partial
+          + question.incorrect;
+
+        const selected = question.options.reduce(
+          (sum, option) => sum + option.count,
+          0,
+        );
+
+        const topDistractor =
+          question.optionCountsAvailable
+            ? [...question.options]
+              .filter(
+                (option) =>
+                  !option.correct && option.count > 0,
+              )
+              .sort(
+                (left, right) =>
+                  right.count - left.count,
+              )[0] || null
+            : null;
+
+        return {
+          ...question,
+          answered,
+          selected,
+          accuracy: answered
+            ? (question.correct / answered) * 100
+            : 0,
+          topDistractor,
+        };
+      })
+      .sort(
+        (left, right) =>
+          left.questionNumber - right.questionNumber,
+      );
+
+    return {
+      questions,
+      missingReports,
+      excludedMixedReports,
+      includedReports,
+    };
+  }
+
+  function questionTypeLabel(type) {
+    return ({
+      MCQ: 'Multiple Choice',
+      MSQ: 'Multiple Select',
+      MATCH: 'Match',
+      DROPDOWN: 'Drop Down',
+      DRAGNDROP: 'Drag-and-Drop',
+    })[type] || clean(type) || 'Question';
+  }
+
+  function renderQuestionAnalysisTab(content, analysis) {
+    const result = buildQuestionAnalysis(analysis);
+
+    if (!result.questions.length) {
+      const message =
+        state.period === 'all'
+          ? 'No saved question data was found. Clear the saved report and collect the selected reports again once.'
+          : `No single-period question data is available for Period ${state.period}. Mixed-period reports cannot be split by period.`;
+
+      content.append(
+        makeElement('div', 'wgmc-empty', message),
+      );
+      return;
+    }
+
+    const toolbar = makeElement(
+      'div',
+      'wgmc-tab-toolbar',
+    );
+
+    const scope =
+      state.period === 'all'
+        ? 'all selected reports'
+        : `Period ${state.period}`;
+
+    toolbar.append(
+      makeElement(
+        'strong',
+        '',
+        `${result.questions.length} questions across `
+          + `${result.includedReports.length} report`
+          + `${result.includedReports.length === 1 ? '' : 's'}`
+          + ` · ${scope}`,
+      ),
+    );
+
+    content.append(toolbar);
+
+    if (result.missingReports.length) {
+      const amount = result.missingReports.length;
+
+      content.append(
+        makeElement(
+          'div',
+          'wgmc-question-warning',
+          `${amount} older saved report`
+            + `${amount === 1 ? '' : 's'} had no question data `
+            + `and ${amount === 1 ? 'was' : 'were'} not included. `
+            + 'Recollect the reports to include everything.',
+        ),
+      );
+    }
+
+    if (result.excludedMixedReports.length) {
+      const amount = result.excludedMixedReports.length;
+
+      content.append(
+        makeElement(
+          'div',
+          'wgmc-question-warning',
+          `${amount} mixed-period report`
+            + `${amount === 1 ? '' : 's'} `
+            + `${amount === 1 ? 'was' : 'were'} excluded because `
+            + 'Wayground provides only combined question totals '
+            + 'for those reports. Choose All periods to include them.',
+        ),
+      );
+    }
+
+    content.append(
+      makeElement(
+        'div',
+        'wgmc-question-note',
+        'Correct percentage uses students who answered that question. '
+          + 'Choice counts are available for Multiple Choice; '
+          + 'Wayground does not provide wrong-choice counts for Match, '
+          + 'Drop Down, or Drag-and-Drop.',
+      ),
+    );
+
+    const headers = [
+      'Question',
+      'Type',
+      'Correct answer',
+      'Received',
+      'Correct',
+      'Partial',
+      'Incorrect',
+      'Unanswered',
+      'Correct %',
+      'Top distractor',
+      'Choices',
+    ];
+
+    const { wrap, body } = createTable(headers);
+    wrap.classList.add('wgmc-question-table');
+
+    result.questions.forEach((question) => {
+      const row = document.createElement('tr');
+
+      const questionCell = document.createElement('td');
+      questionCell.className = 'wgmc-question-cell';
+
+      questionCell.append(
+        makeElement(
+          'strong',
+          '',
+          `Q${question.questionNumber}`,
+        ),
+        makeElement(
+          'div',
+          '',
+          question.questionText,
+        ),
+      );
+
+      const distractorText = question.topDistractor
+        ? `${question.topDistractor.label}. `
+          + `${question.topDistractor.text} — `
+          + `${question.topDistractor.count}`
+        : question.optionCountsAvailable
+          ? 'None selected'
+          : 'Not available';
+
+      const detailRow = document.createElement('tr');
+      detailRow.className = 'wgmc-question-detail-row';
+      detailRow.hidden = true;
+
+      const detailCell = document.createElement('td');
+      detailCell.colSpan = headers.length;
+
+      const detail = makeElement(
+        'div',
+        'wgmc-question-detail',
+      );
+
+      detail.append(
+        makeElement(
+          'div',
+          'wgmc-question-answer-key',
+          `Correct answer: ${question.correctAnswer}`,
+        ),
+      );
+
+      if (
+        question.optionCountsAvailable
+        && question.options.length
+      ) {
+        const choices = makeElement(
+          'div',
+          'wgmc-question-choices',
+        );
+
+        question.options.forEach((option) => {
+          const percent = question.selected
+            ? (option.count / question.selected) * 100
+            : 0;
+
+          const choice = makeElement(
+            'div',
+            `wgmc-question-choice`
+              + `${option.correct ? ' is-correct' : ''}`,
+          );
+
+          choice.append(
+            makeElement(
+              'span',
+              'wgmc-question-choice-label',
+              `${option.label}${option.correct ? ' ✓' : ''}`,
+            ),
+            makeElement(
+              'span',
+              'wgmc-question-choice-text',
+              option.text,
+            ),
+            makeElement(
+              'strong',
+              'wgmc-question-choice-count',
+              `${option.count} · ${formatPercent(percent)}`,
+            ),
+          );
+
+          choices.append(choice);
+        });
+
+        detail.append(choices);
+      } else {
+        detail.append(
+          makeElement(
+            'div',
+            'wgmc-muted',
+            'Wayground does not provide per-choice selection '
+              + `counts for ${questionTypeLabel(question.type)} `
+              + 'questions.',
+          ),
+        );
+      }
+
+      detailCell.append(detail);
+      detailRow.append(detailCell);
+
+      const toggle = button(
+        'Show choices',
+        'wgmc-secondary wgmc-question-toggle',
+        () => {
+          detailRow.hidden = !detailRow.hidden;
+          toggle.textContent = detailRow.hidden
+            ? 'Show choices'
+            : 'Hide choices';
+        },
+      );
+
+      const toggleCell = document.createElement('td');
+      toggleCell.append(toggle);
+
+      row.append(
+        questionCell,
+        makeElement(
+          'td',
+          'wgmc-small',
+          questionTypeLabel(question.type),
+        ),
+        makeElement(
+          'td',
+          'wgmc-question-answer',
+          question.correctAnswer,
+        ),
+        makeElement(
+          'td',
+          'wgmc-number',
+          String(question.totalPossible),
+        ),
+        makeElement(
+          'td',
+          'wgmc-good wgmc-number',
+          String(question.correct),
+        ),
+        makeElement(
+          'td',
+          'wgmc-warn wgmc-number',
+          String(question.partial),
+        ),
+        makeElement(
+          'td',
+          'wgmc-bad wgmc-number',
+          String(question.incorrect),
+        ),
+        makeElement(
+          'td',
+          'wgmc-muted wgmc-number',
+          String(question.unanswered),
+        ),
+        makeElement(
+          'td',
+          'wgmc-number',
+          question.answered
+            ? formatPercent(question.accuracy)
+            : '—',
+        ),
+        makeElement(
+          'td',
+          'wgmc-question-distractor',
+          distractorText,
+        ),
+        toggleCell,
+      );
+
+      body.append(row, detailRow);
+    });
+
+    content.append(wrap);
+  }
+
+
+
+      if (state.activeTab === 'needs') {
+        renderNeedsTab(
+          content,
+          analysis,
+        );
+      }
+
+      if (state.activeTab === 'summary') {
+        renderSummaryTab(
+          content,
+          analysis,
+        );
+      }
+
+      if (state.activeTab === 'all') {
+        renderAllTab(
+          content,
+          analysis,
+          false,
+        );
+      }
+
+      if (state.activeTab === 'below') {
+        renderAllTab(
+          content,
+          analysis,
+          true,
+        );
+      }
+
+      if (state.activeTab === 'questions') renderQuestionAnalysisTab(content, analysis);
+
+      if (state.activeTab === 'review') {
+        renderReviewTab(
+          content,
+          currentReviewAnalysis(),
+        );
+      }
+    }
+
+    tabDefinitions.forEach(
+      ([value, label]) => {
+        const tab = button(
+          label,
+          'wgmc-tab',
+          () => {
+            state.activeTab = value;
+            rerender();
+          },
+        );
+
+        tab.dataset.tab = value;
+        tabs.append(tab);
+      },
+    );
+
+    addDashboardControls(
+      controls,
+      analysis,
+      rerender,
+    );
+
+    controls.append(
+      button(
+        'Possible points',
+        'wgmc-secondary',
+        () => changePossiblePoints(
+          analysis,
+        ),
+      ),
+      button(
+        'Download CSV',
+        'wgmc-secondary',
+        () => exportAnalysis(analysis),
+      ),
+      button(
+        'Manage roster',
+        'wgmc-secondary',
+        showRosterManager,
+      ),
+      button(
+        'Clear saved report',
+        'wgmc-danger-outline',
+        () => {
+          const confirmed = window.confirm(
+            'Clear the saved combined report? Your roster will remain saved.',
+          );
+
+          if (!confirmed) {
+            return;
+          }
+
+          deleteValue(
+            CONFIG.storage.dashboard,
+          );
+
+          closeOverlay();
+        },
+      ),
+    );
+
+    panel.append(
+      metrics,
+      tabs,
+      controls,
+      content,
+    );
+
+    rerender();
+  }
+
+
+  // ========================================================================
+  // 13. STYLES
+  // ========================================================================
+
+  function addStyles() {
+    if (
+      document.getElementById(
+        CONFIG.styleId,
+      )
+    ) {
+      return;
+    }
+
+    const style = document.createElement(
+      'style',
+    );
+
+    style.id = CONFIG.styleId;
+
+    style.textContent = `
+      /* ====================================================================
+         FLOATING MULTI-CLASS BUTTON
+         ==================================================================== */
+
+      #${CONFIG.buttonId} {
+        position: fixed;
+        right: 20px;
+        bottom: 186px;
+        z-index: 2147483000;
+        border: 0;
+        border-radius: 999px;
+        padding: 12px 18px;
+        background: #1d4ed8;
+        color: #fff;
+        font: 700 14px/1.2 Arial, sans-serif;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, .22);
+        cursor: pointer;
+      }
+
+      #${CONFIG.buttonId}:hover {
+        background: #1e40af;
+        transform: translateY(-1px);
+      }
+
+      /* ====================================================================
+         REPORT-SELECTION CHECKBOXES
+         ==================================================================== */
+
+      .wgmc-report-checkbox {
+        width: 20px;
+        height: 20px;
+        flex: 0 0 auto;
+        margin: 0 10px 0 0;
+        accent-color: #1d4ed8;
+        cursor: pointer;
+        outline: 2px solid rgba(29, 78, 216, .18);
+        outline-offset: 2px;
+      }
+
+      /* ====================================================================
+         DASHBOARD OVERLAY AND PANEL
+         ==================================================================== */
+
+      .wgmc-overlay {
+        position: fixed;
+        inset: 0;
+        z-index: 2147483646;
+        display: grid;
+        place-items: center;
+        overflow: hidden;
+        overscroll-behavior: none;
+        padding: 16px;
+        background: rgba(15, 23, 42, .66);
+        font-family: Arial, sans-serif;
+      }
+
+      .wgmc-panel {
+        width: min(760px, 96vw);
+        max-height: 94vh;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        border-radius: 16px;
+        background: #fff;
+        color: #172033;
+        box-shadow: 0 24px 70px rgba(0, 0, 0, .38);
+      }
+
+      .wgmc-panel-wide {
+        width: min(1720px, 98vw);
+        height: min(94vh, 900px);
+      }
+
+      /* ====================================================================
+         DASHBOARD HEADER
+         ==================================================================== */
+
+      .wgmc-header {
+        flex: 0 0 auto;
+        display: flex;
+        justify-content: space-between;
+        align-items: flex-start;
+        padding: 12px 20px 9px;
+        border-bottom: 1px solid #e5e7eb;
+      }
+
+      .wgmc-header h2 {
+        margin: 0;
+        font-size: 21px;
+        line-height: 1.15;
+      }
+
+      .wgmc-header p {
+        margin: 3px 0 0;
+        color: #667085;
+        font-size: 11px;
+        line-height: 1.2;
+      }
+
+      .wgmc-close {
+        border: 0;
+        background: transparent;
+        color: #475467;
+        font-size: 28px;
+        line-height: 1;
+        cursor: pointer;
+      }
+
+      /* ====================================================================
+         GENERAL DIALOG CONTENT
+         ==================================================================== */
+
+      .wgmc-body {
+        padding: 20px 24px;
+        overflow: auto;
+      }
+
+      .wgmc-callout {
+        padding: 12px 14px;
+        border-radius: 9px;
+        background: #eff6ff;
+        color: #1e3a8a;
+        font-size: 13px;
+        line-height: 1.45;
+      }
+
+      .wgmc-actions,
+      .wgmc-launch-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        margin-top: 16px;
+      }
+
+      .wgmc-launch-actions {
+        display: grid;
+      }
+
+      /* ====================================================================
+         BUTTONS
+         ==================================================================== */
+
+      .wgmc-primary,
+      .wgmc-secondary,
+      .wgmc-danger-outline {
+        min-height: 38px;
+        padding: 0 14px;
+        border-radius: 8px;
+        font: 700 13px Arial, sans-serif;
+        cursor: pointer;
+      }
+
+      .wgmc-primary {
+        border: 1px solid #1d4ed8 !important;
+        background: #1d4ed8 !important;
+        background-color: #1d4ed8 !important;
+        color: #fff !important;
+        -webkit-text-fill-color: #fff !important;
+      }
+
+      .wgmc-primary:hover {
+        background: #1e40af !important;
+        background-color: #1e40af !important;
+      }
+
+      .wgmc-secondary {
+        border: 1px solid #cbd5e1;
+        background: #fff;
+        color: #334155;
+      }
+
+      .wgmc-secondary:hover {
+        background: #f8fafc;
+      }
+
+      .wgmc-danger-outline {
+        border: 1px solid #ef4444;
+        background: #fff;
+        color: #b42318;
+      }
+
+      .wgmc-danger-outline:hover {
+        background: #fef2f2;
+      }
+
+      .wgmc-large {
+        min-height: 44px;
+        font-size: 14px;
+      }
+
+      /* ====================================================================
+         ROSTER IMPORT FIELDS
+         ==================================================================== */
+
+      .wgmc-file-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        margin-top: 16px;
+        padding: 10px 12px;
+        border: 1px solid #cbd5e1;
+        border-radius: 8px;
+        font-size: 13px;
+        font-weight: 700;
+      }
+
+      .wgmc-field {
+        display: grid;
+        gap: 6px;
+        margin-top: 16px;
+        color: #475467;
+        font-size: 12px;
+        font-weight: 700;
+      }
+
+      .wgmc-field textarea {
+        padding: 10px;
+        border: 1px solid #cbd5e1;
+        border-radius: 8px;
+        font: 12px/1.4 monospace;
+      }
+
+      .wgmc-status {
+        min-height: 20px;
+        margin-top: 10px;
+        font-size: 12px;
+      }
+
+      .wgmc-error {
+        color: #b42318;
+      }
+
+      .wgmc-success {
+        color: #067647;
+      }
+
+      /* ====================================================================
+         COMPACT STATISTIC BOXES
+         ==================================================================== */
+
+       .wgmc-metrics {
+        flex: 0 0 auto;
+        display: grid;
+        grid-template-columns:
+          repeat(7, minmax(0, 1fr));
+        gap: 6px;
+        padding: 6px 20px 5px;
+      }
+
+      .wgmc-metric {
+        min-width: 0;
+        min-height: 44px;
+        display: grid;
+        gap: 1px;
+        padding: 5px 8px;
+        border: 1px solid #e4e7ec;
+        border-radius: 8px;
+        background: #f8fafc;
+      }
+
+      .wgmc-metric strong {
+        overflow: hidden;
+        font-size: 16px;
+        line-height: 1.05;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .wgmc-metric span {
+        overflow: hidden;
+        color: #667085;
+        font-size: 9px;
+        line-height: 1.05;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .wgmc-tone-green {
+        border-color: #10b981;
+        background: #ecfdf5;
+      }
+
+      .wgmc-tone-red {
+        border-color: #ef4444;
+        background: #fef2f2;
+      }
+
+      .wgmc-tone-amber {
+        border-color: #f59e0b;
+        background: #fffbeb;
+      }
+
+      /* ====================================================================
+         COMPACT DASHBOARD TABS
+         ==================================================================== */
+
+      .wgmc-tabs {
+        flex: 0 0 auto;
+        display: flex;
+        gap: 4px;
+        overflow-x: auto;
+        overflow-y: hidden;
+        padding: 2px 20px 0;
+        border-bottom: 1px solid #e5e7eb;
+      }
+
+      .wgmc-tab {
+        flex: 0 0 auto;
+        padding: 7px 10px;
+        border: 0;
+        border-bottom: 3px solid transparent;
+        background: transparent;
+        color: #475467;
+        font: 700 11px Arial, sans-serif;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+
+      .wgmc-tab.active {
+        border-bottom-color: #1d4ed8;
+        color: #1d4ed8;
+      }
+
+      /* ====================================================================
+         ONE-LINE FILTERS AND ACTION BUTTONS
+         ==================================================================== */
+
+      .wgmc-controls {
+        flex: 0 0 auto;
+        display: flex;
+        align-items: end;
+        flex-wrap: nowrap;
+        gap: 6px;
+        overflow-x: auto;
+        overflow-y: hidden;
+        padding: 7px 20px;
+      }
+
+      .wgmc-controls .wgmc-field-inline {
+        min-width: 0;
+        flex: 1 1 105px;
+        display: grid;
+        gap: 2px;
+        color: #475467;
+        font-size: 9px;
+        font-weight: 700;
+        white-space: nowrap;
+      }
+
+      .wgmc-controls .wgmc-field-inline select,
+      .wgmc-controls .wgmc-field-inline input {
+        width: 100%;
+        min-width: 0;
+        height: 32px;
+        padding: 0 6px;
+        border: 1px solid #cbd5e1;
+        border-radius: 7px;
+        background: #fff;
+        color: #334155;
+        font-size: 11px;
+      }
+
+      .wgmc-controls > button {
+        flex: 0 0 auto;
+        min-height: 32px;
+        height: 32px;
+        padding: 0 9px;
+        font-size: 11px;
+        white-space: nowrap;
+      }
+
+      /* ====================================================================
+         FIXED DASHBOARD WITH SCROLLING TABLE AREA
+         ==================================================================== */
+
+      .wgmc-tab-content {
+        flex: 1 1 auto;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        padding: 0 20px 12px;
+      }
+
+      .wgmc-tab-toolbar {
+        flex: 0 0 auto;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+        margin-bottom: 6px;
+      }
+
+      .wgmc-tab-toolbar strong {
+        font-size: 12px;
+      }
+
+      .wgmc-tab-toolbar button {
+        min-height: 32px;
+        padding: 0 10px;
+        font-size: 11px;
+        white-space: nowrap;
+      }
+
+      .wgmc-dashboard-table {
+        flex: 1 1 auto;
+        min-height: 0;
+        max-height: none;
+        overflow: auto;
+        overscroll-behavior: contain;
+      }
+
+      .wgmc-tab-content:has(.wgmc-review-item) {
+        overflow-y: auto;
+        overscroll-behavior: contain;
+      }
+
+      /* ====================================================================
+         TABLES AND STICKY HEADER ROWS
+         ==================================================================== */
+
+      .wgmc-table-wrap {
+        overflow: auto;
+        border: 1px solid #e4e7ec;
+        border-radius: 10px;
+        background: #fff;
+      }
+
+      .wgmc-table-wrap table {
+        width: 100%;
+        border-collapse: separate;
+        border-spacing: 0;
+        font-size: 12px;
+      }
+
+      .wgmc-table-wrap thead {
+        position: sticky;
+        top: 0;
+        z-index: 10;
+      }
+
+      .wgmc-table-wrap th {
+        position: sticky;
+        top: 0;
+        z-index: 11;
+        padding: 8px 10px;
+        border-bottom: 1px solid #d0d5dd;
+        background: #f2f4f7;
+        color: #475467;
+        text-align: left;
+        white-space: nowrap;
+        box-shadow: 0 2px 3px rgba(15, 23, 42, .08);
+      }
+
+      .wgmc-table-wrap td {
+        padding: 8px 10px;
+        border-top: 1px solid #eaecf0;
+        vertical-align: top;
+      }
+
+      .wgmc-table-wrap tbody tr:first-child td {
+        border-top: 0;
+      }
+
+      .wgmc-table-wrap small {
+        display: block;
+        margin-top: 4px;
+        color: #667085;
+      }
+
+      .wgmc-table-wrap select {
+        min-width: 120px;
+        padding: 7px;
+        border: 1px solid #cbd5e1;
+        border-radius: 7px;
+        background: #fff;
+      }
+
+      .wgmc-number {
+        font-variant-numeric: tabular-nums;
+        font-weight: 700;
+      }
+
+      .wgmc-student-name {
+        min-width: 175px;
+        font-weight: 700;
+      }
+
+      .wgmc-small {
+        min-width: 150px;
+        color: #475467;
+      }
+
+      /* ====================================================================
+         COLLECTION PROGRESS
+         ==================================================================== */
+
+      .wgmc-progress {
+        padding: 12px;
+      }
+
+      .wgmc-progress-bar {
+        height: 12px;
+        overflow: hidden;
+        border-radius: 999px;
+        background: #e2e8f0;
+      }
+
+      .wgmc-progress-fill {
+        width: 0;
+        height: 100%;
+        background: #1d4ed8;
+        transition: width .2s;
+      }
+
+      .wgmc-progress p {
+        margin: 12px 0 0;
+        color: #475467;
+        font-size: 13px;
+      }
+
+      /* ====================================================================
+         COLORS AND STATUS BADGES
+         ==================================================================== */
+
+      .wgmc-good {
+        color: #067647;
+      }
+
+      .wgmc-warn {
+        color: #a15c00;
+      }
+
+      .wgmc-bad {
+        color: #b42318;
+      }
+
+      .wgmc-muted {
+        color: #667085;
+      }
+
+      .wgmc-badge {
+        display: inline-block;
+        padding: 3px 7px;
+        border-radius: 999px;
+        font-size: 10px;
+        font-weight: 800;
+        white-space: nowrap;
+      }
+
+      .wgmc-badge-green {
+        background: #d1fae5;
+        color: #065f46;
+      }
+
+      .wgmc-badge-amber {
+        background: #fef3c7;
+        color: #92400e;
+      }
+
+      .wgmc-badge-red {
+        background: #fee2e2;
+        color: #991b1b;
+      }
+
+      /* ====================================================================
+         NAME-REVIEW ITEMS
+         ==================================================================== */
+
+      .wgmc-review-item {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 15px;
+        margin-bottom: 9px;
+        padding: 12px;
+        border: 1px solid #e4e7ec;
+        border-radius: 9px;
+      }
+
+      .wgmc-review-item > div:first-child {
+        display: grid;
+        gap: 4px;
+      }
+
+      .wgmc-review-item span {
+        color: #667085;
+        font-size: 11px;
+      }
+
+      .wgmc-review-controls {
+        display: flex;
+        gap: 7px;
+      }
+
+      .wgmc-review-controls select {
+        min-width: 210px;
+        padding: 7px;
+        border: 1px solid #cbd5e1;
+        border-radius: 7px;
+      }
+
+      .wgmc-review-error {
+        border-color: #fca5a5;
+        background: #fef2f2;
+      }
+
+      .wgmc-empty {
+        padding: 30px;
+        text-align: center;
+        color: #667085;
+      }
+
+      /* ====================================================================
+         RESPONSIVE LAYOUT
+         ==================================================================== */
+
+      @media (max-width: 1100px) {
+        .wgmc-controls {
+          overflow-x: auto;
+        }
+
+        .wgmc-controls .wgmc-field-inline {
+          min-width: 105px;
+          flex: 0 0 105px;
+        }
+      }
+
+      .wgmc-question-warning{margin:0 0 8px;padding:8px 10px;border:1px solid #f59e0b;border-radius:7px;background:#fffbeb;color:#92400e;font-size:11px;line-height:1.35}
+      .wgmc-question-note{margin:0 0 9px;padding:8px 10px;border-radius:7px;background:#eff6ff;color:#1e3a8a;font-size:11px;line-height:1.35}
+      .wgmc-question-table{max-height:52vh}
+      .wgmc-question-cell{min-width:320px;max-width:480px;line-height:1.35}
+      .wgmc-question-cell strong{display:inline-block;margin-bottom:4px;color:#1d4ed8}
+      .wgmc-question-answer{min-width:180px;max-width:300px;line-height:1.35}
+      .wgmc-question-distractor{min-width:190px;max-width:300px;line-height:1.35}
+      .wgmc-question-toggle{min-height:30px;padding:0 9px;white-space:nowrap;font-size:11px}
+      .wgmc-question-detail-row[hidden]{display:none}
+      .wgmc-question-detail-row td{padding:0!important;background:#f8fafc}
+      .wgmc-question-detail{display:grid;gap:9px;padding:12px 16px;border-top:1px solid #dbe3ef;border-bottom:1px solid #dbe3ef}
+      .wgmc-question-answer-key{font-weight:700;line-height:1.4;color:#334155}
+      .wgmc-question-choices{display:grid;gap:6px}
+      .wgmc-question-choice{display:grid;grid-template-columns:42px minmax(240px,1fr) 100px;align-items:center;gap:8px;padding:7px 9px;border:1px solid #e4e7ec;border-radius:7px;background:#fff}
+      .wgmc-question-choice.is-correct{border-color:#10b981;background:#ecfdf5}
+      .wgmc-question-choice-label{font-weight:800;color:#475467}
+      .wgmc-question-choice-text{line-height:1.35}
+      .wgmc-question-choice-count{text-align:right;font-variant-numeric:tabular-nums}
+
+      @media (max-width: 900px) {
+        .wgmc-metrics {
+          grid-template-columns: repeat(3, 1fr);
+        }
+
+        .wgmc-tabs {
+          overflow-x: auto;
+        }
+
+        .wgmc-review-item {
+          align-items: stretch;
+          flex-direction: column;
+        }
+
+        .wgmc-review-controls {
+          width: 100%;
+        }
+
+        .wgmc-review-controls select {
+          flex: 1;
+        }
+      }
+
+      @media (max-width: 620px) {
+        .wgmc-overlay {
+          padding: 8px;
+        }
+
+        .wgmc-panel-wide {
+          width: 98vw;
+          height: 96vh;
+          max-height: 96vh;
+        }
+
+        .wgmc-metrics {
+          grid-template-columns: repeat(2, 1fr);
+          padding-right: 10px;
+          padding-left: 10px;
+        }
+
+        .wgmc-tabs,
+        .wgmc-controls,
+        .wgmc-tab-content {
+          padding-right: 10px;
+          padding-left: 10px;
+        }
+
+        .wgmc-controls {
+          align-items: end;
+          flex-wrap: nowrap;
+        }
+
+        .wgmc-controls .wgmc-field-inline {
+          width: 105px;
+          min-width: 105px;
+          flex: 0 0 105px;
+        }
+
+        .wgmc-tab-toolbar {
+          align-items: stretch;
+          flex-direction: column;
+        }
+      }
+    `;
+
+    document.head.append(style);
+  }
+
+  // ========================================================================
+  // 14. STARTUP AND WAYGROUND SPA OBSERVER
+  // ========================================================================
+
+  function ensureButton() {
+    if (
+      document.getElementById(
+        CONFIG.buttonId,
+      )
+    ) {
+      return;
+    }
+
+    const open = makeElement(
+      'button',
+      '',
+      'Multi-Class Reports',
+    );
+
+    open.id = CONFIG.buttonId;
+    open.type = 'button';
+
+    open.addEventListener(
+      'click',
+      showLauncher,
+    );
+
+    document.body.append(open);
+  }
+
+  function initialize() {
+    addStyles();
+    ensureButton();
+    injectReportCheckboxes();
+
+    const observe = debounce(
+      () => {
+        ensureButton();
+        injectReportCheckboxes();
+      },
+      100,
+    );
+
+    new MutationObserver(
+      observe,
+    ).observe(
+      document.documentElement,
+      {
+        childList: true,
+        subtree: true,
+      },
+    );
+
+    window.addEventListener(
+      'popstate',
+      () => {
+        ensureButton();
+        injectReportCheckboxes();
+      },
+    );
+  }
+
+  // ========================================================================
+  // 15. START SCRIPT
+  // ========================================================================
+
+  if (globalThis.__WGMC_TEST_MODE__) {
+    globalThis.__WGMC_TEST_API__ = {
+      importRosterCsv,
+      normalizeName,
+      normalizeReportPayload,
+      buildAnalysis,
+      periodSummary,
+      overallSummary,
+      chooseBestAttempt,
+    };
+  } else {
+    initialize();
+  }
+}());
