@@ -1,0 +1,88 @@
+// ==UserScript==
+// @name         Synergy Student Photo Downloader (Button Version)
+// @namespace    http://tampermonkey.net/
+// @version      1.2
+// @description  Add button to download all student photos from Synergy seating chart
+// @author       You
+// @match        https://afsd.edupoint.com/POV_TXP_MAIN.aspx
+// @match        https://afsd.edupoint.com/*
+// @grant        GM_download
+// ==/UserScript==
+
+(function() {
+    'use strict';
+
+    function cleanFileName(name) {
+        return name.replace(/[<>:"/\\|?*]+/g, "_").trim();
+    }
+
+    function extractPhotos(doc) {
+        const students = doc.querySelectorAll('#StudentChart .PictureContainer');
+        if (!students.length) {
+            alert("⚠ No student photos found. Make sure the seating chart is visible.");
+            return;
+        }
+
+        students.forEach(container => {
+            const img = container.querySelector('.Picture img');
+            const nameEl = container.querySelector('.formattedName');
+            if (img && nameEl) {
+                const name = cleanFileName(nameEl.innerText.replace(/\s+/g, "_"));
+                const url = img.src;
+
+                console.log("Downloading:", name, url);
+                GM_download({
+                    url: url,
+                    name: name + ".png",
+                    onerror: err => console.error("Download failed:", name, err)
+                });
+            }
+        });
+
+        alert("✅ Started downloading " + students.length + " student photos.");
+    }
+
+    function handleClick() {
+        try {
+            // Look inside the FRAME_CONTENT if present
+            const frame = document.querySelector('#FRAME_CONTENT');
+            let doc = document;
+            if (frame && frame.contentDocument) {
+                doc = frame.contentDocument;
+            }
+            extractPhotos(doc);
+        } catch (e) {
+            console.error("Error extracting photos:", e);
+            alert("❌ Error extracting photos. Check console.");
+        }
+    }
+
+    function addButton() {
+        if (document.getElementById("downloadPhotosBtn")) return; // avoid duplicates
+
+        const btn = document.createElement("button");
+        btn.id = "downloadPhotosBtn";
+        btn.textContent = "📸 Download Student Photos";
+        btn.style.position = "fixed";
+        btn.style.top = "10px";
+        btn.style.right = "10px";
+        btn.style.zIndex = "9999";
+        btn.style.padding = "8px 12px";
+        btn.style.background = "#0073e6";
+        btn.style.color = "#fff";
+        btn.style.border = "none";
+        btn.style.borderRadius = "6px";
+        btn.style.cursor = "pointer";
+        btn.style.fontSize = "14px";
+
+        btn.addEventListener("click", handleClick);
+        document.body.appendChild(btn);
+
+        console.log("✅ Download button added");
+    }
+
+    window.addEventListener('load', () => {
+        // Wait a little bit in case frames take time
+        setTimeout(addButton, 1500);
+    });
+})();
