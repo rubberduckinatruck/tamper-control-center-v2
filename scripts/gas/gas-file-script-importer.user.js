@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name             GAS File Script Importer
 // @namespace        https://tampermonkey.net/
-// @version          1.7.3
-// @description      Updated to work after Google changed the editor component library and no longer matched up with the tool. Import local .gs, .js, .html, .htm, and .txt files into Google Apps Script using a verified sequential state machine.
+// @version          1.8.0
+// @description      Import local .gs, .js, .html, .htm, .txt, and appsscript.json files into Google Apps Script using a verified sequential state machine.
 // @author           gturnbull
 //
 // @cc-id            gas-file-script-importer
@@ -39,7 +39,7 @@
   // ==========================================================================
 
   const CONFIG = Object.freeze({
-    VERSION: '1.7.3',
+    VERSION: '1.8.0',
 
     IDS: Object.freeze({
       PANEL: 'tm-gas-importer-panel',
@@ -105,8 +105,26 @@
       'js',
       'html',
       'htm',
-      'txt'
+      'txt',
+      'json'
     ]),
+
+    // ===== BIG POPPA PATCH: MANIFEST IMPORT - START =====
+    // ----------------------------------------------------------------
+    // MANIFEST (appsscript.json)
+    // The manifest can only be updated, never created. It shows in the
+    // file list only after the Project Settings option is turned on.
+    // ----------------------------------------------------------------
+    MANIFEST: Object.freeze({
+      FILENAME: 'appsscript.json',
+      NAME: 'appsscript',
+      EXTENSION: 'json',
+      TYPE: 'MANIFEST',
+      SETTING_HINT:
+        'Turn on "Show appsscript.json manifest file in editor" ' +
+        'in Project Settings (gear icon), then import again.'
+    }),
+    // ===== BIG POPPA PATCH: MANIFEST IMPORT - END =====,
 
     TIMEOUTS: Object.freeze({
       ELEMENT_MS: 10000,
@@ -298,6 +316,17 @@
   function inferFileType(filename, source) {
     const extension = getExtension(filename);
 
+    // ===== BIG POPPA PATCH: MANIFEST IMPORT - START =====
+    if (extension === CONFIG.MANIFEST.EXTENSION) {
+      return isManifestFilename(filename)
+        ? {
+            type: CONFIG.MANIFEST.TYPE,
+            outputExtension: CONFIG.MANIFEST.EXTENSION
+          }
+        : null;
+    }
+    // ===== BIG POPPA PATCH: MANIFEST IMPORT - END =====
+
     if (
       extension === 'html' ||
       extension === 'htm'
@@ -344,6 +373,28 @@
 
     return null;
   }
+
+  // ===== BIG POPPA PATCH: MANIFEST IMPORT - START =====
+  /**
+   * True when a local file is the Apps Script manifest (any letter case).
+   */
+  function isManifestFilename(filename) {
+    return (
+      getBaseFilename(filename).toLowerCase() ===
+      CONFIG.MANIFEST.FILENAME
+    );
+  }
+
+  /**
+   * True when a queued record is the manifest.
+   */
+  function isManifestRecord(record) {
+    return Boolean(
+      record &&
+      record.type === CONFIG.MANIFEST.TYPE
+    );
+  }
+  // ===== BIG POPPA PATCH: MANIFEST IMPORT - END =====
 
   function getDisplayFilename(record) {
     return `${record.name}.${record.outputExtension}`;
@@ -1318,7 +1369,7 @@
       document.createElement('div');
 
     dropHelp.textContent =
-      '.gs, .js, .html, .htm, or .txt';
+      '.gs, .js, .html, .htm, .txt, or appsscript.json';
 
     Object.assign(
       dropHelp.style,
@@ -1344,7 +1395,7 @@
     fileInput.multiple = true;
 
     fileInput.accept =
-      '.gs,.js,.html,.htm,.txt';
+      '.gs,.js,.html,.htm,.txt,.json';
 
     fileInput.style.display =
       'none';
@@ -1746,6 +1797,29 @@
       return null;
     }
 
+    // ===== BIG POPPA PATCH: MANIFEST IMPORT - START =====
+    if (typeDetails.type === CONFIG.MANIFEST.TYPE) {
+      try {
+        JSON.parse(source);
+      } catch (error) {
+        throw new ImporterError(
+          PHASES.READ_LOCAL_FILES,
+          'appsscript.json is not valid JSON, so it was not imported (' +
+          getErrorMessage(error) +
+          '). Your other files still import.'
+        );
+      }
+
+      return {
+        originalName: file.name,
+        name: CONFIG.MANIFEST.NAME,
+        type: typeDetails.type,
+        outputExtension: typeDetails.outputExtension,
+        source: String(source)
+      };
+    }
+    // ===== BIG POPPA PATCH: MANIFEST IMPORT - END =====
+
     return {
       originalName: file.name,
 
@@ -1824,7 +1898,9 @@
 
         if (!record) {
           logLine(
-            `[LOCAL] Unsupported file skipped: ${file.name}`
+            getExtension(file.name) === CONFIG.MANIFEST.EXTENSION
+              ? `[LOCAL] Skipped ${file.name}: the only .json file supported is appsscript.json.`
+              : `[LOCAL] Unsupported file skipped: ${file.name}`
           );
 
           continue;
@@ -1845,8 +1921,28 @@
       }
     }
 
+    // ===== BIG POPPA PATCH: MANIFEST IMPORT - START =====
+    // Code files first, manifest last, so a manifest problem cannot keep
+    // the code files from saving. Only one manifest per run.
+    const codeRecords =
+      records.filter(
+        (record) => !isManifestRecord(record)
+      );
+
+    const manifestRecords =
+      records.filter(isManifestRecord);
+
+    manifestRecords.slice(1).forEach((extra) => {
+      logLine(
+        `[LOCAL] Skipped extra manifest: ${extra.originalName} ` +
+        '(only one appsscript.json per import).'
+      );
+    });
+
     const queue =
-      deduplicateRecords(records);
+      deduplicateRecords(codeRecords)
+        .concat(manifestRecords.slice(0, 1));
+    // ===== BIG POPPA PATCH: MANIFEST IMPORT - END =====
 
     if (!queue.length) {
       setStatus(
@@ -1987,6 +2083,72 @@
             record.outputExtension
         );
       }) ||
+      null
+    );
+  }
+
+  function getProjectPane() {
+    const list =
+      document.querySelector(
+        CONFIG.SELECTORS.PROJECT_LIST
+      );
+
+    return (
+      list?.parentElement?.parentElement ||
+      list?.parentElement ||
+      list ||
+      null
+    );
+  }
+
+  function isImporterElement(element) {
+    return Boolean(
+      element?.closest?.(
+        `#${CONFIG.IDS.PANEL}`
+      )
+    );
+  }
+
+  function isSearchInput(element) {
+    return /search/i.test(
+      element?.getAttribute?.('aria-label') || ''
+    );
+  }
+
+  // Any editable inside the file list area that is not the importer panel
+  // or the sidebar search box. Google's new UI shows the inline name field
+  // here when a file is created or renamed.
+  function findProjectPaneEditable() {
+    const pane = getProjectPane();
+
+    if (!pane) {
+      return null;
+    }
+
+    const active =
+      document.activeElement;
+
+    if (
+      isEditableElement(active) &&
+      pane.contains(active) &&
+      !isImporterElement(active) &&
+      !isSearchInput(active)
+    ) {
+      return active;
+    }
+
+    return (
+      Array.from(
+        pane.querySelectorAll(
+          'input, textarea, [contenteditable="true"]'
+        )
+      ).find(
+        (element) =>
+          isEditableElement(element) &&
+          isVisible(element) &&
+          !isImporterElement(element) &&
+          !isSearchInput(element)
+      ) ||
       null
     );
   }
@@ -2227,16 +2389,45 @@
 
     setPhase(
       PHASES.ACTIVATE_FILE_TYPE,
-      `Activating ${label} through keyboard focus.`
+      `Clicking ${label} menu item.`
     );
 
+    const menuIsClosed = () =>
+      !findVisibleAddMenu();
+
+    // 1. Primary: a real click. The new menu items are <li role="menuitem">
+    //    with their own click handler.
+    realClick(menuItem);
+
+    try {
+      await waitFor(
+        () => (menuIsClosed() ? true : null),
+        1500,
+        `Add menu to close after clicking ${label}`
+      );
+
+      await sleep(
+        CONFIG.DELAYS
+          .AFTER_MENU_ACTIVATION_MS
+      );
+
+      return;
+    } catch (error) {
+      if (error?.phase === PHASES.STOPPED) {
+        throw error;
+      }
+
+      logLine(
+        `[FALLBACK] ${label} click did not close the menu. ` +
+        'Trying keyboard activation.'
+      );
+    }
+
+    // 2. Keyboard: focus the exact item and press Enter.
     const originalTabIndex =
       menuItem.getAttribute(
         'tabindex'
       );
-
-    let exactActivationSucceeded =
-      false;
 
     try {
       menuItem.setAttribute(
@@ -2257,9 +2448,6 @@
       ) {
         dispatchEnter(menuItem);
 
-        exactActivationSucceeded =
-          true;
-
         await sleep(
           CONFIG.DELAYS
             .AFTER_MENU_ACTIVATION_MS
@@ -2270,7 +2458,7 @@
         menuItem.removeAttribute(
           'tabindex'
         );
-      } else {
+      } else if (menuItem.isConnected) {
         menuItem.setAttribute(
           'tabindex',
           originalTabIndex
@@ -2278,39 +2466,70 @@
       }
     }
 
-    if (exactActivationSucceeded) {
+    if (menuIsClosed()) {
       return;
     }
 
+    // 3. Arrow keys, but only press Enter once the focused item is the
+    //    right one. A blind arrow count can create the wrong file type.
     logLine(
-      `[FALLBACK] Exact ${label} item did not receive focus. ` +
-      'Using the known keyboard menu sequence.'
+      `[FALLBACK] Using arrow keys to reach ${label}.`
     );
 
     const menu =
+      findVisibleAddMenu() ||
       menuContext.menu;
 
     safeFocus(menu);
 
-    const arrowCount =
-      record.type === 'HTML'
-        ? 2
-        : 1;
-
     for (
       let index = 0;
-      index < arrowCount;
+      index < 4;
       index++
     ) {
-      dispatchArrowDown(menu);
+      const focused =
+        document.activeElement;
+
+      const focusedLabel =
+        normalizeText(
+          focused?.textContent
+        ).toLowerCase();
+
+      if (
+        focused?.getAttribute?.('role') === 'menuitem' &&
+        focusedLabel === label.toLowerCase()
+      ) {
+        dispatchEnter(focused);
+
+        await sleep(
+          CONFIG.DELAYS
+            .AFTER_MENU_ACTIVATION_MS
+        );
+
+        return;
+      }
+
+      dispatchArrowDown(
+        focused instanceof HTMLElement &&
+        menu.contains(focused)
+          ? focused
+          : menu
+      );
+
       await sleep(100);
     }
 
-    dispatchEnter(menu);
+    // Close the menu so it does not interfere with the next attempt.
+    dispatchKey(
+      document.activeElement || menu,
+      'Escape',
+      'Escape',
+      27
+    );
 
-    await sleep(
-      CONFIG.DELAYS
-        .AFTER_MENU_ACTIVATION_MS
+    throw new ImporterError(
+      PHASES.ACTIVATE_FILE_TYPE,
+      `Could not activate the ${label} menu item.`
     );
   }
 
@@ -2335,18 +2554,38 @@
       `Waiting for a new .${record.outputExtension} row.`
     );
 
-    const row =
+    const signal =
       await waitFor(
-        () =>
-          findNewProjectRow(
-            priorRows,
-            record.outputExtension
-          ),
+        () => {
+          const newRow =
+            findNewProjectRow(
+              priorRows,
+              record.outputExtension
+            );
+
+          if (newRow) {
+            return { row: newRow };
+          }
+
+          // Google may show the name field before the row is a full
+          // li[role="option"]. Accept that too; the row is resolved by
+          // name after the rename commits.
+          const editable =
+            findProjectPaneEditable();
+
+          return editable
+            ? { row: null, editable }
+            : null;
+        },
         CONFIG.TIMEOUTS.NEW_ROW_MS,
-        `new ${record.outputExtension} project row`
+        `new ${record.outputExtension} project row or name field`
       );
 
+    const row =
+      signal.row;
+
     const activeElementAtCreation =
+      signal.editable ||
       document.activeElement;
 
     await sleep(
@@ -2354,7 +2593,9 @@
     );
 
     logLine(
-      `[CREATE] New row detected: ${getProjectRowName(row)}`
+      row
+        ? `[CREATE] New row detected: ${getProjectRowName(row) || '(name field open)'}`
+        : '[CREATE] Name field detected before the row appeared.'
     );
 
     logLine(
@@ -2368,6 +2609,111 @@
       row,
       activeElementAtCreation
     };
+  }
+
+  // A leftover "Untitled.gs" from an earlier failed attempt is not in
+  // rename mode, so waiting for its name field never succeeds. Open
+  // rename through the row's "File operations" menu instead. If that
+  // fails, return null so the caller creates a fresh file.
+  async function openRenameOnRow(row, record) {
+    const rowName =
+      getProjectRowName(row);
+
+    logLine(
+      `[RECOVERY] Found leftover ${rowName}. Opening Rename on it.`
+    );
+
+    const existingField =
+      row.querySelector(
+        'input, textarea, [contenteditable="true"]'
+      );
+
+    if (isEditableElement(existingField)) {
+      return {
+        row,
+        activeElementAtCreation:
+          existingField
+      };
+    }
+
+    try {
+      const menuButton =
+        row.querySelector(
+          'button[aria-label^="File operations menu"], button[aria-haspopup]'
+        );
+
+      if (!(menuButton instanceof HTMLElement)) {
+        throw new Error('row menu button not found');
+      }
+
+      realClick(menuButton);
+
+      const renameItem =
+        await waitFor(
+          () =>
+            Array.from(
+              document.querySelectorAll(
+                '[role="menu"] [role="menuitem"]'
+              )
+            ).find(
+              (item) =>
+                isVisible(item) &&
+                /^rename$/i.test(
+                  normalizeText(
+                    item.getAttribute('aria-label') ||
+                    item.textContent
+                  )
+                )
+            ) || null,
+          CONFIG.TIMEOUTS.MENU_MS,
+          `Rename item for ${rowName}`
+        );
+
+      realClick(renameItem);
+
+      const field =
+        await waitFor(
+          () =>
+            (() => {
+              const inRow =
+                row.querySelector(
+                  'input, textarea, [contenteditable="true"]'
+                );
+
+              return isEditableElement(inRow)
+                ? inRow
+                : findProjectPaneEditable();
+            })(),
+          CONFIG.TIMEOUTS.RENAME_TARGET_MS,
+          `name field for ${rowName}`
+        );
+
+      return {
+        row,
+        activeElementAtCreation:
+          field
+      };
+    } catch (error) {
+      if (error?.phase === PHASES.STOPPED) {
+        throw error;
+      }
+
+      logLine(
+        `[RECOVERY] Could not rename ${rowName} ` +
+        `(${getErrorMessage(error)}). Creating a new file instead.`
+      );
+
+      dispatchKey(
+        document.activeElement || document.body,
+        'Escape',
+        'Escape',
+        27
+      );
+
+      await sleep(300);
+
+      return null;
+    }
   }
 
   // ==========================================================================
@@ -2387,19 +2733,31 @@
       isEditableElement(
         activeElementAtCreation
       ) &&
-      normalizeText(
-        readEditableValue(
+      activeElementAtCreation.isConnected &&
+      !isImporterElement(
+        activeElementAtCreation
+      ) &&
+      !isSearchInput(
+        activeElementAtCreation
+      ) &&
+      (
+        normalizeText(
+          readEditableValue(
+            activeElementAtCreation
+          )
+        ).toLowerCase().includes(
+          'untitled'
+        ) ||
+        getProjectPane()?.contains(
           activeElementAtCreation
         )
-      ).toLowerCase().includes(
-        'untitled'
       )
     ) {
       return activeElementAtCreation;
     }
 
     const rowTarget =
-      row.querySelector(
+      row?.querySelector?.(
         'input, textarea, [contenteditable="true"]'
       );
 
@@ -2430,6 +2788,13 @@
       return matchingKnownInput;
     }
 
+    const paneEditable =
+      findProjectPaneEditable();
+
+    if (paneEditable) {
+      return paneEditable;
+    }
+
     const allEditable =
       Array.from(
         document.querySelectorAll(
@@ -2440,7 +2805,8 @@
     return (
       allEditable.find((element) => {
         if (
-          !isEditableElement(element)
+          !isEditableElement(element) ||
+          isImporterElement(element)
         ) {
           return false;
         }
@@ -2555,6 +2921,7 @@
       ).toLowerCase();
 
     if (
+      originalRow?.isConnected &&
       originalRowName ===
       expectedName
     ) {
@@ -3183,6 +3550,26 @@
         previousSnapshot
       );
 
+    // ===== BIG POPPA PATCH: MANIFEST IMPORT - START =====
+    // The manifest editor opens as a .json model (file:///.../file_0.json).
+    // Refuse to write manifest text into any other open file.
+    if (isManifestRecord(record)) {
+      const uri =
+        editorContext.model.uri
+          ? String(editorContext.model.uri.toString())
+          : '';
+
+      if (!/\.json$/i.test(uri)) {
+        throw new ImporterError(
+          PHASES.WRITE_SOURCE,
+          'The open editor is not appsscript.json (' +
+          (uri || 'unknown file') +
+          '). Nothing was written.'
+        );
+      }
+    }
+    // ===== BIG POPPA PATCH: MANIFEST IMPORT - END =====
+
     await writeSourceToModel(
       editorContext,
       record.source
@@ -3218,17 +3605,16 @@
     const temporaryRow =
       findTemporaryProjectRow(record);
 
-    if (temporaryRow) {
-      logLine(
-        `[RECOVERY] Reusing temporary row: ` +
-        `${getProjectRowName(temporaryRow)}`
-      );
+    const reusedContext =
+      temporaryRow
+        ? await openRenameOnRow(
+            temporaryRow,
+            record
+          )
+        : null;
 
-      context = {
-        row: temporaryRow,
-        activeElementAtCreation:
-          document.activeElement
-      };
+    if (reusedContext) {
+      context = reusedContext;
     } else {
       context =
         await createNewProjectRow(
@@ -3305,6 +3691,38 @@
 
     const existingRow =
       findExistingProjectRow(record);
+
+    // ===== BIG POPPA PATCH: MANIFEST IMPORT - START =====
+    if (isManifestRecord(record)) {
+      if (!existingRow) {
+        throw new ImporterError(
+          PHASES.CHECK_EXISTING_FILE,
+          'appsscript.json is not showing in the file list. ' +
+          CONFIG.MANIFEST.SETTING_HINT
+        );
+      }
+
+      // Always updated, whatever the Replace checkbox says: the manifest
+      // always exists, so skipping it would mean it never updates.
+      logLine(
+        '[MANIFEST] Updating appsscript.json.'
+      );
+
+      await replaceExistingRecord(
+        existingRow,
+        record
+      );
+
+      state.completed++;
+
+      setPhase(
+        PHASES.COMPLETE,
+        'Updated appsscript.json.'
+      );
+
+      return;
+    }
+    // ===== BIG POPPA PATCH: MANIFEST IMPORT - END =====
 
     const overwrite =
       document.getElementById(
@@ -3422,6 +3840,26 @@
           'Aborting the queue.'
         );
       }
+
+      // ===== BIG POPPA PATCH: MANIFEST IMPORT - START =====
+      const manifestQueued =
+        records.some(isManifestRecord);
+
+      const manifestVisible =
+        getProjectRows().some(
+          (row) =>
+            getProjectRowName(row).toLowerCase() ===
+            CONFIG.MANIFEST.FILENAME
+        );
+
+      if (manifestQueued && !manifestVisible) {
+        logLine(
+          '[WARNING] appsscript.json is in this import but not showing ' +
+          'in the file list, so it will fail. ' +
+          CONFIG.MANIFEST.SETTING_HINT
+        );
+      }
+      // ===== BIG POPPA PATCH: MANIFEST IMPORT - END =====
 
       for (
         let index = 0;
@@ -3671,6 +4109,27 @@
       logLine(
         `[DIAG] Rename inputs found: ${renameInputs.length}`
       );
+
+      const paneEditable =
+        findProjectPaneEditable();
+
+      logLine(
+        '[DIAG] Name field in file list: ' +
+        (paneEditable
+          ? `${describeElement(paneEditable)} value="${readEditableValue(paneEditable)}"`
+          : 'none')
+      );
+
+      const leftovers =
+        rows
+          .map(getProjectRowName)
+          .filter((name) => /^untitled/i.test(name));
+
+      if (leftovers.length) {
+        logLine(
+          `[DIAG] Leftover untitled files: ${leftovers.join(', ')}`
+        );
+      }
 
       renameInputs.forEach(
         (input, index) => {
