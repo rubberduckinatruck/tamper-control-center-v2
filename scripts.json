@@ -10,33 +10,33 @@
   },
   "build": {
     "scanned": 27,
-    "published": 12,
-    "skipped": 15,
-    "warnings": 104,
+    "published": 11,
+    "skipped": 16,
+    "warnings": 106,
     "draftsValidated": 0
   },
   "summary": {
-    "total": 12,
-    "current": 12,
+    "total": 11,
+    "current": 11,
     "archived": 0,
     "byCategory": {
       "canva": 1,
       "class-companion": 1,
       "gmail": 1,
-      "google-apps-script": 3,
+      "google-apps-script": 2,
       "google-classroom": 2,
       "gpt": 2,
       "special-education": 1,
       "wayground": 1
     },
     "byRole": {
-      "development": 3,
+      "development": 2,
       "personal": 4,
       "teaching": 5
     },
     "byStatus": {
       "beta": 1,
-      "live": 11
+      "live": 10
     }
   },
   "scripts": [
@@ -183,43 +183,6 @@
       "requires": [],
       "runAt": "document-idle",
       "noframes": false
-    },
-    {
-      "id": "gas-file-script-exporter",
-      "name": "Google Apps Script File Exporter",
-      "installedName": "GAS File Script Exporter",
-      "version": "1.2.0",
-      "description": "Export Apps Script project files from the editor UI: real clicks, Monaco/DOM/init-data fallbacks, TT/CSP-safe, duplicate-handling, progress UI, safe guards, and optional force-.txt download mode.",
-      "author": "Big Poppa",
-      "namespace": "https://tampermonkey.net/",
-      "category": "google-apps-script",
-      "role": "development",
-      "status": "live",
-      "tags": [
-        "apps script",
-        "backup",
-        "development",
-        "exporter",
-        "google"
-      ],
-      "note": null,
-      "file": "scripts/gas/gas-file-script-exporter.user.js",
-      "installUrl": "https://raw.githubusercontent.com/rubberduckinatruck/tamper-control-center-v2/main/scripts/gas/gas-file-script-exporter.user.js",
-      "updateUrl": "https://raw.githubusercontent.com/rubberduckinatruck/tamper-control-center-v2/main/scripts/gas/gas-file-script-exporter.user.js",
-      "matches": [
-        "https://script.google.com/*/home/projects/*/edit",
-        "https://script.google.com/home/projects/*/edit",
-        "https://script.google.com/u/0/home/projects/*"
-      ],
-      "includes": [],
-      "excludes": [],
-      "grants": [
-        "GM_addStyle",
-        "unsafeWindow"
-      ],
-      "requires": [],
-      "runAt": "document-idle",
-      "noframes": true
     },
     {
       "id": "gas-file-script-importer",
@@ -471,5 +434,5 @@
       "noframes": true
     }
   ],
-  "migrationNotice": "15 userscripts are awaiting valid metadata and were skipped."
+  "migrationNotice": "16 userscripts are awaiting valid metadata and were skipped."
 }
